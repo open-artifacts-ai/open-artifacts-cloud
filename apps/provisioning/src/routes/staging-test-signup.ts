@@ -71,12 +71,30 @@ export async function stagingTestSignupSub(email: string): Promise<string> {
   return `rl-test:${(await sha256Hex(email)).slice(0, 24)}`;
 }
 
+/**
+ * True only for a staging QA throwaway signup principal minted by a real
+ * staging admin handoff (`OA_ENV === "staging"`, `kind === "user"`, valid
+ * `@test.open-artifacts-staging.app` email with matching `hd`, and the exact
+ * deterministic `rl-test:<24-hex-sha256(email)>` subject). Never matches in
+ * production or for an OAuth session from Google/GitHub/Microsoft/Apple.
+ */
+export async function isStagingTestSignupPrincipal(
+  env: Pick<Env, "OA_ENV">,
+  p: Principal,
+): Promise<boolean> {
+  if (env.OA_ENV !== "staging" || p.kind !== "user") return false;
+  if (!p.email || !p.sub || p.hd !== STAGING_TEST_SIGNUP_DOMAIN) return false;
+  const email = normalizeStagingTestEmail(p.email);
+  if (!email) return false;
+  return p.sub === (await stagingTestSignupSub(email));
+}
+
 const NO_REFERRER = { "referrer-policy": "no-referrer" } as const;
 
 /**
  * Admin mint handler (`POST /api/v1/staging/test-signup-session`).
- * Caller has already passed host policy, pre_ip rate limit, admin Origin,
- * admin session authn, CSRF check, and write rate limit in `app.ts`.
+ * Caller has already passed host policy, pre_ip rate limit, admin session
+ * authn, POST method, admin Origin/CSRF checks, and write rate limit in `app.ts`.
  */
 export async function mintStagingTestSignup(
   env: Env,
@@ -88,17 +106,8 @@ export async function mintStagingTestSignup(
   status: number;
   body: { url: string; email: string; expiresAt: number };
 }> {
-  if (env.OA_ENV !== "staging") throw new ApiError("not_found");
-  if (p.kind !== "admin") {
-    await audit(env, {
-      action: "authz.refused",
-      actor: p,
-      outcome: "refused",
-      code: "forbidden",
-      ip,
-      detail: { action: STAGING_TEST_SIGNUP_MINT_ACTION },
-    }).catch(() => {});
-    throw new ApiError("forbidden");
+  if (env.OA_ENV !== "staging" || p.kind !== "admin") {
+    throw new ApiError("not_found");
   }
 
   const parsed = StagingTestSignupSchema.safeParse(body);
@@ -147,7 +156,7 @@ export async function mintStagingTestSignup(
       outcome: "ok",
       ip,
       email,
-      detail: { emailHmac, sub, expiresAt },
+      detail: { emailHmac, expiresAt },
     }),
   ]);
 
@@ -253,7 +262,7 @@ export async function redeemStagingTestHandoff(
     outcome: "ok",
     ip,
     email,
-    detail: { emailHmac, sub: expectedSub },
+    detail: { emailHmac },
   });
 
   const headers = new Headers({

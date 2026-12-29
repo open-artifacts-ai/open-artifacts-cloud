@@ -236,6 +236,15 @@ async function route(
     );
   }
 
+  // Staging-only QA helper (#1176): mint a single-use signup handoff URL.
+  // Evaluated before generic Origin so wrong env, wrong host, and missing/
+  // expired/revoked/non-admin sessions fail closed with 404 while retaining
+  // pre_ip limit, real admin Origin/CSRF checks, and the write limit.
+  if (path === STAGING_TEST_SIGNUP_PATH) {
+    if (env.OA_ENV !== "staging" || host !== "admin") return notFound();
+    return stagingTestSignupRoute(req, env, clientIp(req), signin.now?.());
+  }
+
   // Browser writes: Origin before authn (4.2).
   if (host === "admin" || host === "signup") {
     const o = checkOrigin(req, env, host);
@@ -302,12 +311,6 @@ async function route(
   if (host === "admin" && path === CLAIM_FREE_PATH) {
     if (req.method !== "POST") return methodNotAllowed("POST");
     return claimFreeRoute(req, env, clientIp(req));
-  }
-
-  if (path === STAGING_TEST_SIGNUP_PATH) {
-    if (env.OA_ENV !== "staging" || host !== "admin") return notFound();
-    if (req.method !== "POST") return methodNotAllowed("POST");
-    return stagingTestSignupRoute(req, env, clientIp(req), signin.now?.());
   }
 
   const refPath = host === "admin" ? REFERRAL_PATH_RE.exec(path) : null;
@@ -464,9 +467,9 @@ async function claimFreeRoute(
 
 /**
  * Staging-only QA helper (#1176): mint a single-use signup handoff URL on
- * admin.open-artifacts-staging.app. Admin host, so Origin was checked; authn,
- * CSRF and the write limit run here like claimFreeRoute, and
- * mintStagingTestSignup admits an admin session on staging only.
+ * admin.open-artifacts-staging.app. Authenticates first so missing, expired,
+ * revoked, or non-admin sessions fail closed with 404, then enforces POST,
+ * real admin Origin/CSRF checks, and the write limit.
  */
 async function stagingTestSignupRoute(
   req: Request,
@@ -475,7 +478,10 @@ async function stagingTestSignupRoute(
   now?: number,
 ): Promise<Response> {
   const p = await authenticate(req, env, "admin", now);
-  if (isRefusal(p)) return refuse(env, "auth", p.code, req);
+  if (isRefusal(p) || p.kind !== "admin") return notFound();
+  if (req.method !== "POST") return methodNotAllowed("POST");
+  const o = checkOrigin(req, env, "admin");
+  if (o) return refuse(env, "csrf", o.code, req);
   const c = checkCsrf(req, env, p);
   if (c) return refuse(env, "csrf", c.code, req);
   return guard(async () => {

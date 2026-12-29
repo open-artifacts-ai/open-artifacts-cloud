@@ -2,7 +2,12 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { handle as appHandle } from "../src/app.js";
 import { randomToken, sha256Hex } from "../src/auth/crypto.js";
 import { csrfToken } from "../src/auth/csrf.js";
-import { createSession, SESSION_COOKIE } from "../src/auth/session.js";
+import {
+  createSession,
+  revokeSession,
+  SESSION_COOKIE,
+  sessionHash,
+} from "../src/auth/session.js";
 import {
   createSignupSession,
   SIGNUP_COOKIE,
@@ -15,6 +20,7 @@ import {
   HANDOFF_KEY_PREFIX,
   HANDOFF_SESSION_HOST,
   HANDOFF_TTL_MS,
+  isStagingTestSignupPrincipal,
   mintStagingTestSignup,
   normalizeStagingTestEmail,
   redeemStagingTestHandoff,
@@ -25,6 +31,7 @@ import {
   STAGING_TEST_SIGNUP_REDEEM_ACTION,
   stagingTestSignupSub,
 } from "../src/routes/staging-test-signup.js";
+import { admission } from "../src/signup/gate.js";
 import {
   ADMIN,
   ADMIN_P,
@@ -62,7 +69,7 @@ function call(
 }
 
 async function seedAdminHeaders(env: Env, now: number = Date.now()) {
-  const { sid } = await createSession(
+  const { sid, expiresAt } = await createSession(
     env,
     { email: "me@example.com", sub: "123", authAt: now },
     now,
@@ -71,6 +78,7 @@ async function seedAdminHeaders(env: Env, now: number = Date.now()) {
   return {
     sid,
     csrf,
+    expiresAt,
     headers: {
       origin: ADMIN,
       "content-type": "application/json",
@@ -163,25 +171,49 @@ describe("staging test signup helpers", () => {
 });
 
 describe("prod fail-closed (OA_ENV !== staging)", () => {
-  it("POST mint returns 404 in prod even with a valid admin session, CSRF, and Origin; writes zero D1 rows", async () => {
+  it("POST mint returns 404 in prod with/without Origin and with/without admin session; sets no cookie and writes zero D1 rows", async () => {
     const e = fakeEnv({ OA_ENV: "prod" });
     const now = Date.now();
-    const { headers } = await seedAdminHeaders(e.env, now);
+    const { sid, csrf, headers } = await seedAdminHeaders(e.env, now);
     const beforeAudits = (await auditsByAction(STAGING_TEST_SIGNUP_MINT_ACTION))
       .length;
-
-    const res = await call(e, `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        email: "qa-prod@test.open-artifacts-staging.app",
-      }),
+    const payload = JSON.stringify({
+      email: "qa-prod@test.open-artifacts-staging.app",
     });
 
-    expect(res.status).toBe(404);
-    expect(await errorCode(res)).toBe("not_found");
-    expect(res.headers.getSetCookie()).toEqual([]);
-    expect(await handoffRows()).toHaveLength(0);
+    const prodCases: Array<{ name: string; headers: Record<string, string> }> =
+      [
+        { name: "with Origin + valid admin session", headers },
+        {
+          name: "without Origin + valid admin session",
+          headers: {
+            "content-type": "application/json",
+            cookie: `${SESSION_COOKIE}=${sid}`,
+            "x-csrf-token": csrf,
+          },
+        },
+        {
+          name: "with Origin + no session",
+          headers: { origin: ADMIN, "content-type": "application/json" },
+        },
+        {
+          name: "without Origin + no session",
+          headers: { "content-type": "application/json" },
+        },
+      ];
+
+    for (const c of prodCases) {
+      const res = await call(e, `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`, {
+        method: "POST",
+        headers: c.headers,
+        body: payload,
+      });
+      expect(res.status, c.name).toBe(404);
+      expect(await errorCode(res), c.name).toBe("not_found");
+      expect(res.headers.getSetCookie(), c.name).toEqual([]);
+      expect(await handoffRows(), c.name).toHaveLength(0);
+    }
+
     expect((await auditsByAction(STAGING_TEST_SIGNUP_MINT_ACTION)).length).toBe(
       beforeAudits,
     );
@@ -189,8 +221,11 @@ describe("prod fail-closed (OA_ENV !== staging)", () => {
     // Non-POST in prod also returns 404 (never 405).
     const getRes = await call(e, `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`, {
       method: "GET",
+      headers: { cookie: `${SESSION_COOKIE}=${sid}` },
     });
     expect(getRes.status).toBe(404);
+    expect(getRes.headers.getSetCookie()).toEqual([]);
+    expect(await handoffRows()).toHaveLength(0);
   });
 
   it("GET redeem returns 404 in prod, sets zero cookies, and leaves D1 untouched", async () => {
@@ -248,12 +283,28 @@ describe("prod fail-closed (OA_ENV !== staging)", () => {
     expect(postRes.status).toBe(404);
   });
 
-  it("direct handler functions also fail closed when OA_ENV !== staging", async () => {
-    const e = fakeEnv({ OA_ENV: "prod" });
+  it("direct handler functions also fail closed with 404 when OA_ENV !== staging or principal is non-admin", async () => {
+    const prod = fakeEnv({ OA_ENV: "prod" });
     await expect(
       mintStagingTestSignup(
-        e.env,
+        prod.env,
         ADMIN_P,
+        { email: "qa-1@test.open-artifacts-staging.app" },
+        "192.0.2.1",
+      ),
+    ).rejects.toMatchObject({ code: "not_found" } satisfies Partial<ApiError>);
+
+    const staging = fakeEnv({ OA_ENV: "staging" });
+    await expect(
+      mintStagingTestSignup(
+        staging.env,
+        {
+          kind: "test-admin",
+          actorKey: "test-admin:qa",
+          rateKey: "test-admin:qa",
+          label: "qa",
+          scopes: [],
+        },
         { email: "qa-1@test.open-artifacts-staging.app" },
         "192.0.2.1",
       ),
@@ -261,37 +312,53 @@ describe("prod fail-closed (OA_ENV !== staging)", () => {
 
     const redeemRes = await redeemStagingTestHandoff(
       new Request(`${SIGNUP}${STAGING_TEST_HANDOFF_PATH}?t=${randomToken(32)}`),
-      e.env,
+      prod.env,
       "192.0.2.1",
     );
     expect(redeemRes.status).toBe(404);
+    expect(await handoffRows()).toHaveLength(0);
   });
 });
 
 describe("wrong host and method enforcement (staging)", () => {
-  it("mint on signup or api host returns 404; redeem on admin or api host returns 404", async () => {
+  it("mint on signup or api host returns 404 with or without Origin; redeem on admin or api host returns 404", async () => {
     const e = fakeEnv({ OA_ENV: "staging" });
     const body = JSON.stringify({
       email: "qa-host@test.open-artifacts-staging.app",
     });
 
-    const mintOnSignup = await call(e, `${SIGNUP}${STAGING_TEST_SIGNUP_PATH}`, {
-      method: "POST",
-      headers: { origin: SIGNUP, "content-type": "application/json" },
-      body,
-    });
-    expect(mintOnSignup.status).toBe(404);
-
-    for (const apiPath of [
-      STAGING_TEST_SIGNUP_PATH,
-      "/v1/staging/test-signup-session",
-    ]) {
-      const mintOnApi = await call(e, `${API}${apiPath}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body,
-      });
-      expect(mintOnApi.status, apiPath).toBe(404);
+    for (const [label, url, headers] of [
+      [
+        "signup with Origin",
+        `${SIGNUP}${STAGING_TEST_SIGNUP_PATH}`,
+        { origin: SIGNUP, "content-type": "application/json" },
+      ],
+      [
+        "signup without Origin",
+        `${SIGNUP}${STAGING_TEST_SIGNUP_PATH}`,
+        { "content-type": "application/json" },
+      ],
+      [
+        "api /api/v1 with Origin",
+        `${API}${STAGING_TEST_SIGNUP_PATH}`,
+        { origin: API, "content-type": "application/json" },
+      ],
+      [
+        "api /api/v1 without Origin",
+        `${API}${STAGING_TEST_SIGNUP_PATH}`,
+        { "content-type": "application/json" },
+      ],
+      [
+        "api /v1 without Origin",
+        `${API}/v1/staging/test-signup-session`,
+        { "content-type": "application/json" },
+      ],
+    ] as const) {
+      const res = await call(e, url, { method: "POST", headers, body });
+      expect(res.status, label).toBe(404);
+      expect(await errorCode(res), label).toBe("not_found");
+      expect(res.headers.getSetCookie(), label).toEqual([]);
+      expect(await handoffRows(), label).toHaveLength(0);
     }
 
     const tok = randomToken(32);
@@ -300,22 +367,48 @@ describe("wrong host and method enforcement (staging)", () => {
       `${ADMIN}${STAGING_TEST_HANDOFF_PATH}?t=${tok}`,
     );
     expect(redeemOnAdmin.status).toBe(404);
+    expect(redeemOnAdmin.headers.getSetCookie()).toEqual([]);
 
     const redeemOnApi = await call(
       e,
       `${API}${STAGING_TEST_HANDOFF_PATH}?t=${tok}`,
     );
     expect(redeemOnApi.status).toBe(404);
+    expect(redeemOnApi.headers.getSetCookie()).toEqual([]);
+    expect(await handoffRows()).toHaveLength(0);
   });
 
-  it("enforces 405 with Allow header for wrong methods on staging hosts", async () => {
+  it("enforces 405 with Allow header for live staging admin on wrong method, and 404 for unauthenticated GET", async () => {
     const e = fakeEnv({ OA_ENV: "staging" });
+    const now = Date.now();
+    const { sid } = await seedAdminHeaders(e.env, now);
 
-    const mintGet = await call(e, `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`, {
-      method: "GET",
-    });
+    // Unauthenticated GET on staging admin -> 404 (does not reveal route).
+    const unauthGet = await call(
+      e,
+      `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`,
+      { method: "GET" },
+      () => now,
+    );
+    expect(unauthGet.status).toBe(404);
+    expect(await errorCode(unauthGet)).toBe("not_found");
+    expect(unauthGet.headers.getSetCookie()).toEqual([]);
+    expect(await handoffRows()).toHaveLength(0);
+
+    // Authenticated real staging admin GET -> 405 with Allow: POST.
+    const mintGet = await call(
+      e,
+      `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`,
+      {
+        method: "GET",
+        headers: { cookie: `${SESSION_COOKIE}=${sid}` },
+      },
+      () => now,
+    );
     expect(mintGet.status).toBe(405);
     expect(mintGet.headers.get("allow")).toBe("POST");
+    expect(mintGet.headers.getSetCookie()).toEqual([]);
+    expect(await handoffRows()).toHaveLength(0);
 
     const redeemPost = await call(e, `${SIGNUP}${STAGING_TEST_HANDOFF_PATH}`, {
       method: "POST",
@@ -323,65 +416,93 @@ describe("wrong host and method enforcement (staging)", () => {
     });
     expect(redeemPost.status).toBe(405);
     expect(redeemPost.headers.get("allow")).toBe("GET");
+    expect(redeemPost.headers.getSetCookie()).toEqual([]);
   });
 });
 
 describe("authn, CSRF, Origin, and principal enforcement on staging admin", () => {
-  it("refuses unauthenticated, bearer auth, signup cookie, test-admin session, bad CSRF, bad Origin, and rate limit", async () => {
+  it("returns 404 (no cookie, zero D1 rows) for missing, expired, revoked, test-admin, and signup-cookie sessions", async () => {
     const e = fakeEnv({ OA_ENV: "staging" });
     const now = Date.now();
     const payload = JSON.stringify({
       email: "qa-auth@test.open-artifacts-staging.app",
     });
 
-    // Missing Origin -> 403 csrf_failed.
-    const noOrigin = await call(e, `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: payload,
-    });
-    expect([noOrigin.status, await errorCode(noOrigin)]).toEqual([
-      403,
-      "csrf_failed",
-    ]);
-
-    // Wrong Origin -> 403 csrf_failed.
-    for (const badOrigin of [SIGNUP, "https://evil.test"]) {
-      const r = await call(e, `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`, {
-        method: "POST",
-        headers: { origin: badOrigin, "content-type": "application/json" },
-        body: payload,
-      });
-      expect([r.status, await errorCode(r)], badOrigin).toEqual([
-        403,
-        "csrf_failed",
-      ]);
+    // 1. No cookie (with valid Origin and without Origin) -> 404.
+    for (const [label, headers] of [
+      [
+        "no cookie with Origin",
+        { origin: ADMIN, "content-type": "application/json" },
+      ],
+      ["no cookie without Origin", { "content-type": "application/json" }],
+    ] as const) {
+      const r = await call(
+        e,
+        `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`,
+        { method: "POST", headers, body: payload },
+        () => now,
+      );
+      expect([r.status, await errorCode(r)], label).toEqual([404, "not_found"]);
+      expect(r.headers.getSetCookie(), label).toEqual([]);
+      expect(await handoffRows(), label).toHaveLength(0);
     }
 
-    // Unauthenticated (valid Origin, no cookie) -> 401.
-    const unauth = await call(e, `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`, {
-      method: "POST",
-      headers: { origin: ADMIN, "content-type": "application/json" },
-      body: payload,
-    });
-    expect([unauth.status, await errorCode(unauth)]).toEqual([
-      401,
-      "unauthenticated",
+    // 2. Expired admin cookie (with valid Origin + CSRF) -> 404.
+    const expiredAdmin = await seedAdminHeaders(e.env, now);
+    const expiredRes = await call(
+      e,
+      `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`,
+      { method: "POST", headers: expiredAdmin.headers, body: payload },
+      () => expiredAdmin.expiresAt + 1,
+    );
+    expect([expiredRes.status, await errorCode(expiredRes)]).toEqual([
+      404,
+      "not_found",
     ]);
+    expect(expiredRes.headers.getSetCookie()).toEqual([]);
+    expect(await handoffRows()).toHaveLength(0);
 
-    // Bearer header on admin host -> 401.
-    const bearer = await call(e, `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`, {
-      method: "POST",
-      headers: {
-        origin: ADMIN,
-        authorization: "Bearer oat_test",
-        "content-type": "application/json",
+    // 3. Revoked admin cookie (with valid Origin + CSRF) -> 404.
+    const revokedAdmin = await seedAdminHeaders(e.env, now);
+    await revokeSession(e.env, await sessionHash(revokedAdmin.sid), now);
+    const revokedRes = await call(
+      e,
+      `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`,
+      { method: "POST", headers: revokedAdmin.headers, body: payload },
+      () => now,
+    );
+    expect([revokedRes.status, await errorCode(revokedRes)]).toEqual([
+      404,
+      "not_found",
+    ]);
+    expect(revokedRes.headers.getSetCookie()).toEqual([]);
+    expect(await handoffRows()).toHaveLength(0);
+
+    // 4. Staging test-admin session (kind: "test-admin", with valid Origin + CSRF) -> 404.
+    const testAdmin = await mintTestAdminSession(e.env, now);
+    const testAdminRes = await call(
+      e,
+      `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`,
+      {
+        method: "POST",
+        headers: {
+          origin: ADMIN,
+          "content-type": "application/json",
+          cookie: `${SESSION_COOKIE}=${testAdmin.sid}`,
+          "x-csrf-token": await csrfToken(e.env, testAdmin.sid),
+        },
+        body: payload,
       },
-      body: payload,
-    });
-    expect(bearer.status).toBe(401);
+      () => now,
+    );
+    expect([testAdminRes.status, await errorCode(testAdminRes)]).toEqual([
+      404,
+      "not_found",
+    ]);
+    expect(testAdminRes.headers.getSetCookie()).toEqual([]);
+    expect(await handoffRows()).toHaveLength(0);
 
-    // Signup session cookie (non-admin) -> 401.
+    // 5. Signup session cookie (__Host-oa-signup, with valid Origin) -> 404.
     const signupSid = await createSignupSession(
       e.env,
       {
@@ -405,60 +526,149 @@ describe("authn, CSRF, Origin, and principal enforcement on staging admin", () =
         },
         body: payload,
       },
+      () => now,
     );
     expect([
       withSignupCookie.status,
       await errorCode(withSignupCookie),
-    ]).toEqual([401, "unauthenticated"]);
+    ]).toEqual([404, "not_found"]);
+    expect(withSignupCookie.headers.getSetCookie()).toEqual([]);
+    expect(await handoffRows()).toHaveLength(0);
+  });
 
-    // Missing or wrong CSRF with valid admin cookie -> 403 csrf_failed.
+  it("enforces Origin/CSRF (403), bearer host policy (401), pre_ip limit (429), and write limit (429) for real staging admin", async () => {
+    const e = fakeEnv({ OA_ENV: "staging" });
+    const now = Date.now();
+    const payload = JSON.stringify({
+      email: "qa-auth@test.open-artifacts-staging.app",
+    });
     const { sid, csrf } = await seedAdminHeaders(e.env, now);
+
+    // Missing Origin with live real admin session -> 403 csrf_failed.
+    const noOrigin = await call(
+      e,
+      `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: `${SESSION_COOKIE}=${sid}`,
+          "x-csrf-token": csrf,
+        },
+        body: payload,
+      },
+      () => now,
+    );
+    expect([noOrigin.status, await errorCode(noOrigin)]).toEqual([
+      403,
+      "csrf_failed",
+    ]);
+    expect(noOrigin.headers.getSetCookie()).toEqual([]);
+    expect(await handoffRows()).toHaveLength(0);
+
+    // Wrong Origin with live real admin session -> 403 csrf_failed.
+    for (const badOrigin of [SIGNUP, "https://evil.test"]) {
+      const r = await call(
+        e,
+        `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`,
+        {
+          method: "POST",
+          headers: {
+            origin: badOrigin,
+            "content-type": "application/json",
+            cookie: `${SESSION_COOKIE}=${sid}`,
+            "x-csrf-token": csrf,
+          },
+          body: payload,
+        },
+        () => now,
+      );
+      expect([r.status, await errorCode(r)], badOrigin).toEqual([
+        403,
+        "csrf_failed",
+      ]);
+      expect(r.headers.getSetCookie(), badOrigin).toEqual([]);
+      expect(await handoffRows(), badOrigin).toHaveLength(0);
+    }
+
+    // Missing or wrong CSRF with live real admin session -> 403 csrf_failed.
     for (const badCsrf of [undefined, "", `${csrf}x`, "wrong"]) {
-      const r = await call(e, `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`, {
+      const r = await call(
+        e,
+        `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`,
+        {
+          method: "POST",
+          headers: {
+            origin: ADMIN,
+            "content-type": "application/json",
+            cookie: `${SESSION_COOKIE}=${sid}`,
+            ...(badCsrf === undefined ? {} : { "x-csrf-token": badCsrf }),
+          },
+          body: payload,
+        },
+        () => now,
+      );
+      expect([r.status, await errorCode(r)], String(badCsrf)).toEqual([
+        403,
+        "csrf_failed",
+      ]);
+      expect(r.headers.getSetCookie(), String(badCsrf)).toEqual([]);
+      expect(await handoffRows(), String(badCsrf)).toHaveLength(0);
+    }
+
+    // Bearer header on admin host -> 401 (global browser host policy).
+    const bearer = await call(e, `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`, {
+      method: "POST",
+      headers: {
+        origin: ADMIN,
+        authorization: "Bearer oat_test",
+        "content-type": "application/json",
+      },
+      body: payload,
+    });
+    expect(bearer.status).toBe(401);
+    expect(bearer.headers.getSetCookie()).toEqual([]);
+
+    // Pre-auth IP rate limit still applies before route check -> 429.
+    e.limits.RL_PV_PRE_IP.allow = false;
+    const preIpLimited = await call(
+      e,
+      `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`,
+      {
         method: "POST",
         headers: {
           origin: ADMIN,
           "content-type": "application/json",
           cookie: `${SESSION_COOKIE}=${sid}`,
-          ...(badCsrf === undefined ? {} : { "x-csrf-token": badCsrf }),
+          "x-csrf-token": csrf,
         },
         body: payload,
-      });
-      expect([r.status, await errorCode(r)], String(badCsrf)).toEqual([
-        403,
-        "csrf_failed",
-      ]);
-    }
-
-    // Staging test-admin session (kind: "test-admin") -> 403 forbidden.
-    const testAdmin = await mintTestAdminSession(e.env, now);
-    const testAdminRes = await call(e, `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`, {
-      method: "POST",
-      headers: {
-        origin: ADMIN,
-        "content-type": "application/json",
-        cookie: `${SESSION_COOKIE}=${testAdmin.sid}`,
-        "x-csrf-token": await csrfToken(e.env, testAdmin.sid),
       },
-      body: payload,
-    });
-    expect([testAdminRes.status, await errorCode(testAdminRes)]).toEqual([
-      403,
-      "forbidden",
+      () => now,
+    );
+    expect([preIpLimited.status, await errorCode(preIpLimited)]).toEqual([
+      429,
+      "rate_limited",
     ]);
+    e.limits.RL_PV_PRE_IP.allow = true;
 
     // Write rate limit -> 429.
     e.limits.RL_PV_WRITE.allow = false;
-    const limited = await call(e, `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`, {
-      method: "POST",
-      headers: {
-        origin: ADMIN,
-        "content-type": "application/json",
-        cookie: `${SESSION_COOKIE}=${sid}`,
-        "x-csrf-token": csrf,
+    const limited = await call(
+      e,
+      `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`,
+      {
+        method: "POST",
+        headers: {
+          origin: ADMIN,
+          "content-type": "application/json",
+          cookie: `${SESSION_COOKIE}=${sid}`,
+          "x-csrf-token": csrf,
+        },
+        body: payload,
       },
-      body: payload,
-    });
+      () => now,
+    );
     expect([limited.status, await errorCode(limited)]).toEqual([
       429,
       "rate_limited",
@@ -574,7 +784,7 @@ describe("happy path, single-use replay protection, concurrency, expiry, and dow
     });
     expect(directCookieRes.status).toBe(401);
 
-    // Verify mint audit row: no raw target email and no raw token.
+    // Verify mint audit row: exact detail keys only, no unkeyed sub, raw email, or raw token.
     const mintAudits = await auditsByAction(STAGING_TEST_SIGNUP_MINT_ACTION);
     const lastMintAudit = mintAudits[mintAudits.length - 1];
     expect(lastMintAudit).toMatchObject({
@@ -583,16 +793,15 @@ describe("happy path, single-use replay protection, concurrency, expiry, and dow
       outcome: "ok",
     });
     expect(lastMintAudit?.email_hmac).toMatch(/^[0-9a-f]{32}$/);
-    const mintDetail = JSON.parse(String(lastMintAudit?.detail ?? "{}")) as {
-      emailHmac?: string;
-      sub?: string;
-      expiresAt?: number;
-    };
+    const mintDetail = JSON.parse(
+      String(lastMintAudit?.detail ?? "{}"),
+    ) as Record<string, unknown>;
+    expect(Object.keys(mintDetail).sort()).toEqual(["emailHmac", "expiresAt"]);
     expect(mintDetail).toEqual({
       emailHmac: lastMintAudit?.email_hmac,
-      sub: expectedSub,
       expiresAt: now + HANDOFF_TTL_MS,
     });
+    expect(JSON.stringify(lastMintAudit)).not.toContain(expectedSub);
     expect(JSON.stringify(lastMintAudit)).not.toContain(targetEmail);
     expect(JSON.stringify(lastMintAudit)).not.toContain(token);
 
@@ -616,7 +825,7 @@ describe("happy path, single-use replay protection, concurrency, expiry, and dow
     // Handoff row is gone after atomic consumption.
     expect(await handoffRows()).toHaveLength(0);
 
-    // Verify redeem audit row: no raw email and no raw token.
+    // Verify redeem audit row: exact detail keys only, no unkeyed sub, raw email, or raw token.
     const redeemAudits = await auditsByAction(
       STAGING_TEST_SIGNUP_REDEEM_ACTION,
     );
@@ -627,10 +836,14 @@ describe("happy path, single-use replay protection, concurrency, expiry, and dow
       outcome: "ok",
     });
     expect(lastRedeemAudit?.email_hmac).toMatch(/^[0-9a-f]{32}$/);
-    expect(JSON.parse(String(lastRedeemAudit?.detail ?? "{}"))).toEqual({
+    const redeemDetail = JSON.parse(
+      String(lastRedeemAudit?.detail ?? "{}"),
+    ) as Record<string, unknown>;
+    expect(Object.keys(redeemDetail).sort()).toEqual(["emailHmac"]);
+    expect(redeemDetail).toEqual({
       emailHmac: lastRedeemAudit?.email_hmac,
-      sub: expectedSub,
     });
+    expect(JSON.stringify(lastRedeemAudit)).not.toContain(expectedSub);
     expect(JSON.stringify(lastRedeemAudit)).not.toContain(targetEmail);
     expect(JSON.stringify(lastRedeemAudit)).not.toContain(token);
 
@@ -869,5 +1082,293 @@ describe("happy path, single-use replay protection, concurrency, expiry, and dow
       headers: { cookie: `${SIGNUP_COOKIE}=${oldSid}` },
     });
     expect(oldMe.status).toBe(401);
+  });
+});
+
+describe("staging invite-mode QA admission (SIGNUPS_ENABLED = invite / test-users / false)", () => {
+  it("admits an admin-minted staging QA session under SIGNUPS_ENABLED=invite with an empty allowlist", async () => {
+    const e = fakeEnv({
+      OA_ENV: "staging",
+      SIGNUPS_ENABLED: "invite",
+      SIGNUP_WORKSPACE_CHOOSER: "1",
+    });
+    const now = Date.now();
+    const { headers } = await seedAdminHeaders(e.env, now);
+    const targetEmail = "qa-01@test.open-artifacts-staging.app";
+    const expectedSub = await stagingTestSignupSub(targetEmail);
+
+    // Confirm signup_allowlist is empty.
+    expect(
+      await db
+        .prepare("SELECT COUNT(*) AS n FROM signup_allowlist")
+        .first<{ n: number }>(),
+    ).toEqual({ n: 0 });
+
+    const mintRes = await call(
+      e,
+      `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ email: targetEmail }),
+      },
+      () => now,
+    );
+    expect(mintRes.status).toBe(201);
+    const { url } = (await mintRes.json()) as { url: string };
+
+    const redeemRes = await call(e, url, { method: "GET" }, () => now);
+    expect(redeemRes.status).toBe(303);
+    const signupSid = cookieVal(redeemRes, SIGNUP_COOKIE);
+    expect(signupSid).toBeTruthy();
+
+    const meRes = await call(e, `${SIGNUP}/api/v1/me`, {
+      headers: { cookie: `${SIGNUP_COOKIE}=${signupSid}` },
+    });
+    expect(meRes.status).toBe(200);
+    const me = (await meRes.json()) as { csrf: string; email: string };
+    expect(me.email).toBe(targetEmail);
+
+    const statusRes = await call(e, `${SIGNUP}/api/v1/signup`, {
+      headers: { cookie: `${SIGNUP_COOKIE}=${signupSid}` },
+    });
+    expect(statusRes.status).toBe(200);
+    expect(await statusRes.json()).toEqual({ stage: "none", gate: "allowed" });
+
+    const wsRes = await call(e, `${SIGNUP}/api/v1/signup/workspaces`, {
+      headers: { cookie: `${SIGNUP_COOKIE}=${signupSid}` },
+    });
+    expect(wsRes.status).toBe(200);
+    expect(await wsRes.json()).toEqual({ workspaces: [], canCreate: true });
+
+    const createRes = await call(e, `${SIGNUP}/api/v1/installs`, {
+      method: "POST",
+      headers: {
+        origin: SIGNUP,
+        "content-type": "application/json",
+        cookie: `${SIGNUP_COOKIE}=${signupSid}`,
+        "x-csrf-token": me.csrf,
+      },
+      body: JSON.stringify({
+        requestId: "qa-invite-ok-00000000001",
+        slug: "qa-invite-ws",
+        turnstile: "tok",
+      }),
+    });
+    expect(createRes.status).toBe(202);
+    const row = await db
+      .prepare("SELECT owner_sub, slug FROM signups WHERE slug = ?")
+      .bind("qa-invite-ws")
+      .first<{ owner_sub: string; slug: string }>();
+    expect(row).toEqual({ owner_sub: expectedSub, slug: "qa-invite-ws" });
+  });
+
+  it("refuses a regular Google OAuth session with the throwaway email/hd (non-rl-test sub) under SIGNUPS_ENABLED=invite", async () => {
+    const e = fakeEnv({
+      OA_ENV: "staging",
+      SIGNUPS_ENABLED: "invite",
+      SIGNUP_WORKSPACE_CHOOSER: "1",
+    });
+    const now = Date.now();
+    const targetEmail = "qa-01@test.open-artifacts-staging.app";
+    const oauthSid = await createSignupSession(
+      e.env,
+      {
+        email: targetEmail,
+        sub: "google-oauth-sub-1234567890",
+        hd: STAGING_TEST_SIGNUP_DOMAIN,
+        authAt: now,
+      },
+      now,
+    );
+
+    const meRes = await call(e, `${SIGNUP}/api/v1/me`, {
+      headers: { cookie: `${SIGNUP_COOKIE}=${oauthSid}` },
+    });
+    expect(meRes.status).toBe(200);
+    const me = (await meRes.json()) as { csrf: string };
+
+    const statusRes = await call(e, `${SIGNUP}/api/v1/signup`, {
+      headers: { cookie: `${SIGNUP_COOKIE}=${oauthSid}` },
+    });
+    expect(statusRes.status).toBe(200);
+    expect(await statusRes.json()).toEqual({ stage: "none", gate: "waitlist" });
+
+    const wsRes = await call(e, `${SIGNUP}/api/v1/signup/workspaces`, {
+      headers: { cookie: `${SIGNUP_COOKIE}=${oauthSid}` },
+    });
+    expect(wsRes.status).toBe(200);
+    expect(await wsRes.json()).toEqual({ workspaces: [], canCreate: false });
+
+    const createRes = await call(e, `${SIGNUP}/api/v1/installs`, {
+      method: "POST",
+      headers: {
+        origin: SIGNUP,
+        "content-type": "application/json",
+        cookie: `${SIGNUP_COOKIE}=${oauthSid}`,
+        "x-csrf-token": me.csrf,
+      },
+      body: JSON.stringify({
+        requestId: "qa-oauth-blocked-0000001",
+        slug: "qa-oauth-ws",
+        turnstile: "tok",
+      }),
+    });
+    expect(createRes.status).toBe(403);
+    expect(await createRes.json()).toMatchObject({
+      error: { code: "forbidden", details: { reason: "not_invited" } },
+    });
+  });
+
+  it("keeps SIGNUPS_ENABLED=false closed even for an admin-minted staging QA session, and admits under test-users", async () => {
+    const email = "qa-01@test.open-artifacts-staging.app";
+    const sub = await stagingTestSignupSub(email);
+
+    // SIGNUPS_ENABLED=false -> closed / 503 signups_closed.
+    const closedEnv = fakeEnv({
+      OA_ENV: "staging",
+      SIGNUPS_ENABLED: "false",
+      SIGNUP_WORKSPACE_CHOOSER: "1",
+    });
+    const now = Date.now();
+    const { headers } = await seedAdminHeaders(closedEnv.env, now);
+    const mintRes = await call(
+      closedEnv,
+      `${ADMIN}${STAGING_TEST_SIGNUP_PATH}`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ email }),
+      },
+      () => now,
+    );
+    expect(mintRes.status).toBe(201);
+    const { url } = (await mintRes.json()) as { url: string };
+    const redeemRes = await call(closedEnv, url, { method: "GET" }, () => now);
+    expect(redeemRes.status).toBe(303);
+    const signupSid = cookieVal(redeemRes, SIGNUP_COOKIE);
+    expect(signupSid).toBeTruthy();
+
+    const me = (await (
+      await call(closedEnv, `${SIGNUP}/api/v1/me`, {
+        headers: { cookie: `${SIGNUP_COOKIE}=${signupSid}` },
+      })
+    ).json()) as { csrf: string };
+
+    const statusRes = await call(closedEnv, `${SIGNUP}/api/v1/signup`, {
+      headers: { cookie: `${SIGNUP_COOKIE}=${signupSid}` },
+    });
+    expect(statusRes.status).toBe(200);
+    expect(await statusRes.json()).toEqual({ stage: "none" });
+
+    const createRes = await call(closedEnv, `${SIGNUP}/api/v1/installs`, {
+      method: "POST",
+      headers: {
+        origin: SIGNUP,
+        "content-type": "application/json",
+        cookie: `${SIGNUP_COOKIE}=${signupSid}`,
+        "x-csrf-token": me.csrf,
+      },
+      body: JSON.stringify({
+        requestId: "qa-closed-0000000000001",
+        slug: "qa-closed-ws",
+        turnstile: "tok",
+      }),
+    });
+    expect([createRes.status, await errorCode(createRes)]).toEqual([
+      503,
+      "signups_closed",
+    ]);
+
+    // SIGNUPS_ENABLED=test-users -> admitted for staging QA principal only.
+    const testUsersEnv = fakeEnv({
+      OA_ENV: "staging",
+      SIGNUPS_ENABLED: "test-users",
+    });
+    const qaPrincipal = {
+      kind: "user" as const,
+      actorKey: `user:${sub}`,
+      rateKey: `user:${sub}`,
+      label: email,
+      scopes: [],
+      email,
+      sub,
+      hd: STAGING_TEST_SIGNUP_DOMAIN,
+    };
+    expect(
+      await isStagingTestSignupPrincipal(testUsersEnv.env, qaPrincipal),
+    ).toBe(true);
+    expect(await admission(testUsersEnv.env, qaPrincipal)).toBe("admitted");
+    expect(
+      await admission(testUsersEnv.env, {
+        ...qaPrincipal,
+        sub: "google-sub-not-qa",
+      }),
+    ).toBe("closed");
+  });
+
+  it("hard fail-closes in prod (OA_ENV=prod, SIGNUPS_ENABLED=invite) even with a matching rl-test: sub", async () => {
+    const e = fakeEnv({
+      OA_ENV: "prod",
+      SIGNUPS_ENABLED: "invite",
+      SIGNUP_WORKSPACE_CHOOSER: "1",
+    });
+    const now = Date.now();
+    const email = "qa-01@test.open-artifacts-staging.app";
+    const sub = await stagingTestSignupSub(email);
+    const principal = {
+      kind: "user" as const,
+      actorKey: `user:${sub}`,
+      rateKey: `user:${sub}`,
+      label: email,
+      scopes: [],
+      email,
+      sub,
+      hd: STAGING_TEST_SIGNUP_DOMAIN,
+    };
+
+    expect(await isStagingTestSignupPrincipal(e.env, principal)).toBe(false);
+    expect(await admission(e.env, principal)).toBe("not_invited");
+
+    const sid = await createSignupSession(
+      e.env,
+      {
+        email,
+        sub,
+        hd: STAGING_TEST_SIGNUP_DOMAIN,
+        authAt: now,
+      },
+      now,
+    );
+    const me = (await (
+      await call(e, `${SIGNUP}/api/v1/me`, {
+        headers: { cookie: `${SIGNUP_COOKIE}=${sid}` },
+      })
+    ).json()) as { csrf: string };
+
+    const statusRes = await call(e, `${SIGNUP}/api/v1/signup`, {
+      headers: { cookie: `${SIGNUP_COOKIE}=${sid}` },
+    });
+    expect(statusRes.status).toBe(200);
+    expect(await statusRes.json()).toEqual({ stage: "none", gate: "waitlist" });
+
+    const createRes = await call(e, `${SIGNUP}/api/v1/installs`, {
+      method: "POST",
+      headers: {
+        origin: SIGNUP,
+        "content-type": "application/json",
+        cookie: `${SIGNUP_COOKIE}=${sid}`,
+        "x-csrf-token": me.csrf,
+      },
+      body: JSON.stringify({
+        requestId: "qa-prod-blocked-0000001",
+        slug: "qa-prod-ws",
+        turnstile: "tok",
+      }),
+    });
+    expect(createRes.status).toBe(403);
+    expect(await createRes.json()).toMatchObject({
+      error: { code: "forbidden", details: { reason: "not_invited" } },
+    });
   });
 });
