@@ -46,15 +46,15 @@ export async function exchange(
   };
   // Each waiting answer has already held on one real job notification.
   // Never do this in the redline group. An idle repair goes pending at once.
+  const canWait = i.action === "prepare" || i.action === "recovery";
   const until = now() + 17 * 60_000;
   for (let n = 0; ; n++) {
     const final = n >= 48 || now() >= until;
     const r = await request({
       ...body,
-      wait: !final && i.action === "prepare" && !i.full,
+      wait: !final && canWait,
     });
-    if (r?.status === "waiting" && i.action === "prepare" && !i.full && !final)
-      continue;
+    if (r?.status === "waiting" && canWait && !final) continue;
     if (
       ![
         "observe",

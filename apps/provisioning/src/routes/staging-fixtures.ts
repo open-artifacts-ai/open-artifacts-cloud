@@ -440,8 +440,7 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
         (job.status === "queued" || job.status === "running") &&
         parsed.data.wait &&
         env.JOB_WAIT &&
-        action === "prepare" &&
-        suite === "candidate"
+        (action === "prepare" || action === "recovery")
       ) {
         const row = await db
           .prepare(
