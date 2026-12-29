@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { retryBackoff } from "@oa/provision";
 import {
   BusError,
   connectRequest,
@@ -10,7 +11,9 @@ import {
 import { directoryChange } from "./coordination.ts";
 import { InfraError } from "./fetch-timeout.ts";
 import { paceHook, sendProbe } from "./http.ts";
+import { note } from "./notes.ts";
 import { mask } from "./oidc.ts";
+import { retryAfterMs } from "./prod.ts";
 import { PAGE_WITHIN_MS, ProbeFail, type Run } from "./provisioning.ts";
 import { liveRun, rawTargets } from "./provisioning-live.ts";
 import { BREACH_MARK } from "./report.ts";
@@ -646,19 +649,146 @@ export async function signIn(
   return { side: s, pat, cookie: `${SESSION_COOKIE}=${j.cookie}` };
 }
 
-/** GET /api/v1/bus/ping with the PAT: the bus must be on at both installs. */
-export async function requireBusOn(s: Signed): Promise<void> {
-  const r = await fetch(`${s.side.app}/api/v1/bus/ping`, {
-    headers: bearer(s.pat),
-    redirect: "manual",
-  });
-  await r.text();
-  if (r.status === 404)
-    throw new ProbeFail(
-      `${s.side.name}'s bus is off (404): STAGING_BUS_SLUGS must list it and it must have been rendered since`,
+/** Per-side deadline for transient 503 storage_unavailable retries on GET /api/v1/bus/ping. */
+export const BUS_PING_DEADLINE_MS = 20_000;
+/** Default per-attempt timeout for GET /api/v1/bus/ping, clamped to remaining deadline. */
+export const BUS_PING_PER_TRY_MS = 10_000;
+/** Minimum wait between bus ping retries so Retry-After: 0 never tight-loops. */
+export const BUS_PING_MIN_WAIT_MS = 1_000;
+
+export interface RequireBusOnOpts {
+  fetch?: typeof fetch;
+  now?: () => number;
+  wait?: (ms: number) => Promise<void>;
+  deadlineMs?: number;
+  perTryMs?: number;
+}
+
+/** True only when `text` is a JSON object with `error.code === "storage_unavailable"`. */
+function isStorageUnavailableBody(text: string): boolean {
+  try {
+    const v = JSON.parse(text) as unknown;
+    if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+    const err = (v as Record<string, unknown>).error;
+    if (err === null || typeof err !== "object" || Array.isArray(err))
+      return false;
+    return (err as Record<string, unknown>).code === "storage_unavailable";
+  } catch {
+    return false;
+  }
+}
+
+/** Reads `res.text()`, aborting and cancelling the body stream if `signal` fires. */
+async function readTextBounded(
+  res: Response,
+  signal: AbortSignal,
+): Promise<string> {
+  if (signal.aborted) {
+    await res.body?.cancel().catch(() => {});
+    throw (
+      signal.reason ??
+      new DOMException("The operation was aborted.", "TimeoutError")
     );
-  if (r.status !== 200)
-    throw new ProbeFail(`${s.side.name} bus ping answered ${r.status}`);
+  }
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => {
+      void res.body?.cancel().catch(() => {});
+      reject(
+        signal.reason ??
+          new DOMException("The operation was aborted.", "TimeoutError"),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  const textPromise = res.text();
+  textPromise.catch(() => {});
+  try {
+    return await Promise.race([textPromise, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * GET /api/v1/bus/ping with the PAT: the bus must be on at both installs.
+ * Retries strictly on 503 with JSON `error.code === "storage_unavailable"` and
+ * a valid Retry-After header, bounded by a 20 s per-side deadline.
+ */
+export async function requireBusOn(
+  s: Signed,
+  o: RequireBusOnOpts = {},
+): Promise<void> {
+  const f = o.fetch ?? globalThis.fetch;
+  const now = o.now ?? Date.now;
+  const wait = o.wait ?? retryBackoff;
+  const deadlineMs = o.deadlineMs ?? BUS_PING_DEADLINE_MS;
+  const perTryMs = o.perTryMs ?? BUS_PING_PER_TRY_MS;
+  const deadline = now() + deadlineMs;
+  let retries = 0;
+
+  for (;;) {
+    const remaining = deadline - now();
+    if (remaining <= 0)
+      throw new ProbeFail(
+        `${s.side.name} bus ping timed out after ${retries} ${retries === 1 ? "retry" : "retries"}`,
+      );
+    const timeoutMs = Math.min(perTryMs, remaining);
+    const signal = AbortSignal.timeout(timeoutMs);
+    let r: Response;
+    let body: string;
+    try {
+      r = await f(`${s.side.app}/api/v1/bus/ping`, {
+        headers: bearer(s.pat),
+        redirect: "manual",
+        signal,
+      });
+      body = await readTextBounded(r, signal);
+    } catch (e) {
+      if (
+        signal.aborted ||
+        (e instanceof Error &&
+          (e.name === "TimeoutError" || e.name === "AbortError"))
+      )
+        throw new ProbeFail(
+          `${s.side.name} bus ping timed out (${Math.round(timeoutMs)} ms bound${retries > 0 ? `, after ${retries} ${retries === 1 ? "retry" : "retries"}` : ""})`,
+        );
+      throw e;
+    }
+    if (r.status === 404)
+      throw new ProbeFail(
+        `${s.side.name}'s bus is off (404): STAGING_BUS_SLUGS must list it and it must have been rendered since`,
+      );
+    if (r.status === 200) {
+      if (now() > deadline)
+        throw new ProbeFail(
+          `${s.side.name} bus ping answered 200 after ${deadlineMs / 1000} s deadline`,
+        );
+      if (retries > 0)
+        note(
+          `bus ping recovered: ${s.side.name} answered 200 after ${retries} ${retries === 1 ? "retry" : "retries"} (503 storage_unavailable)`,
+        );
+      return;
+    }
+    const retryMs =
+      r.status === 503 && isStorageUnavailableBody(body)
+        ? retryAfterMs(r.headers.get("retry-after"), now())
+        : undefined;
+    if (retryMs === undefined)
+      throw new ProbeFail(`${s.side.name} bus ping answered ${r.status}`);
+    const waitMs = Math.max(BUS_PING_MIN_WAIT_MS, retryMs);
+    const beforeWait = deadline - now();
+    if (beforeWait <= 0 || waitMs >= beforeWait)
+      throw new ProbeFail(
+        `${s.side.name} bus ping answered 503 (storage_unavailable; deadline exceeded after ${retries} ${retries === 1 ? "retry" : "retries"})`,
+      );
+    await wait(waitMs);
+    if (deadline - now() <= 0)
+      throw new ProbeFail(
+        `${s.side.name} bus ping answered 503 (storage_unavailable; deadline exceeded after ${retries} ${retries === 1 ? "retry" : "retries"})`,
+      );
+    retries++;
+  }
 }
 
 /** One upgrade request, the socket closed at once: status and body. */

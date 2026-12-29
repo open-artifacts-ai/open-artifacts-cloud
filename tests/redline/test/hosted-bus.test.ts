@@ -18,6 +18,9 @@ import {
   BUS_PAIR_LOG_FILE,
   BUS_PAIR_STARTED_FILE,
   BUS_PAIR_WAIT_MS,
+  BUS_PING_DEADLINE_MS,
+  BUS_PING_MIN_WAIT_MS,
+  BUS_PING_PER_TRY_MS,
   type BusPair,
   busPairEnded,
   busPairSides,
@@ -29,11 +32,14 @@ import {
   listsName,
   RECONNECT_AT_MS,
   readBusPair,
+  requireBusOn,
+  type Signed,
   type SuspendIo,
   suspendCase,
   waitBusPair,
   writeBusPair,
 } from "../src/hosted-bus.ts";
+import { takeFileNotes } from "../src/notes.ts";
 import { ProbeFail, Run } from "../src/provisioning.ts";
 import {
   awaitPairEnd,
@@ -83,6 +89,7 @@ const scratch = () => {
 };
 afterEach(() => {
   vi.restoreAllMocks();
+  takeFileNotes();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
@@ -852,5 +859,333 @@ describe("the revoke inside the job's deadline (cloud #202)", () => {
     expect(out.mock.calls.map((c) => String(c[0])).join("")).toContain(
       "rl-busb: suspended at cleanup, resuming",
     );
+  });
+});
+
+describe("requireBusOn", () => {
+  const SIGNED_A: Signed = {
+    side: PAIR.busa,
+    pat: "oa_pat_secretpatvalue1234567890",
+    cookie: "__Host-oa_session=secretcookievalue1234567890",
+  };
+  const storageUnavailableBody = JSON.stringify({
+    error: {
+      code: "storage_unavailable",
+      message: "Temporarily unavailable. Try again shortly.",
+    },
+  });
+  const okRes = () =>
+    new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  const storage503 = (retryAfter?: string) =>
+    new Response(storageUnavailableBody, {
+      status: 503,
+      headers: {
+        "content-type": "application/json",
+        ...(retryAfter !== undefined ? { "retry-after": retryAfter } : {}),
+      },
+    });
+
+  function makeClock(start = 1_700_000_000_000) {
+    let t = start;
+    const waits: number[] = [];
+    return {
+      now: () => t,
+      advance: (ms: number) => {
+        t += ms;
+      },
+      elapsed: () => t - start,
+      waits,
+      wait: async (ms: number) => {
+        waits.push(ms);
+        t += ms;
+      },
+    };
+  }
+
+  it("passes immediately on a single 200 and emits no recovery note", async () => {
+    const clock = makeClock();
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(okRes());
+    await requireBusOn(SIGNED_A, {
+      fetch: fetchMock,
+      now: clock.now,
+      wait: clock.wait,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(clock.waits).toEqual([]);
+    expect(takeFileNotes()).toEqual([]);
+  });
+
+  it("retries transient 503 storage_unavailable with Retry-After: 5, passes on 200, and records a redacted note", async () => {
+    const clock = makeClock();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(storage503("5"))
+      .mockResolvedValueOnce(okRes());
+    await requireBusOn(SIGNED_A, {
+      fetch: fetchMock,
+      now: clock.now,
+      wait: clock.wait,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(clock.waits).toEqual([5_000]);
+    const notes = takeFileNotes();
+    expect(notes).toHaveLength(1);
+    const n = notes[0] ?? "";
+    expect(n).toContain("rl-busa");
+    expect(n).toContain("1 retry");
+    expect(n).toContain("storage_unavailable");
+    expect(n).not.toContain(SIGNED_A.side.installId);
+    expect(n).not.toContain("open-artifacts-staging.app");
+    expect(n).not.toContain(SIGNED_A.pat);
+    expect(n).not.toContain(SIGNED_A.cookie);
+  });
+
+  it("honours valid IMF-fixdate Retry-After and applies minimum wait floor on Retry-After: 0", async () => {
+    const start = Date.UTC(2026, 11, 29, 14, 33, 0);
+    const clock = makeClock(start);
+    const targetDate = new Date(start + 4_000).toUTCString();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(storage503(targetDate))
+      .mockResolvedValueOnce(storage503("0"))
+      .mockResolvedValueOnce(okRes());
+    await requireBusOn(SIGNED_A, {
+      fetch: fetchMock,
+      now: clock.now,
+      wait: clock.wait,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(clock.waits).toEqual([4_000, BUS_PING_MIN_WAIT_MS]);
+    const notes = takeFileNotes();
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain("2 retries");
+  });
+
+  it("honours the 20 s deadline on persistent 503 storage_unavailable without sleeping past it or retrying at/after 20 s", async () => {
+    const clock = makeClock();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => storage503("5"));
+    const err = await requireBusOn(SIGNED_A, {
+      fetch: fetchMock,
+      now: clock.now,
+      wait: clock.wait,
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(ProbeFail);
+    expect((err as Error).message).toMatch(/rl-busa bus ping answered 503/);
+    // t=0 (try 1) -> wait 5s -> t=5 (try 2) -> wait 5s -> t=10 (try 3) -> wait 5s -> t=15 (try 4) -> 5s >= 5s remaining -> stop!
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(clock.waits).toEqual([5_000, 5_000, 5_000]);
+    expect(clock.elapsed()).toBeLessThan(BUS_PING_DEADLINE_MS);
+    expect(takeFileNotes()).toEqual([]);
+  });
+
+  it("stops without sending a retry if clock reaches the deadline during wait", async () => {
+    const clock = makeClock();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(storage503("5"));
+    const err = await requireBusOn(SIGNED_A, {
+      fetch: fetchMock,
+      now: clock.now,
+      wait: async () => {
+        clock.advance(BUS_PING_DEADLINE_MS);
+      },
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(ProbeFail);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a late 200 arriving past the 20 s deadline with ProbeFail", async () => {
+    const clock = makeClock();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(storage503("5"))
+      .mockImplementationOnce(async () => {
+        clock.advance(16_000); // 5s wait + 16s in-flight = 21s > 20s deadline
+        return okRes();
+      });
+    const err = await requireBusOn(SIGNED_A, {
+      fetch: fetchMock,
+      now: clock.now,
+      wait: clock.wait,
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(ProbeFail);
+    expect((err as Error).message).toMatch(/200 after 20 s deadline/);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(takeFileNotes()).toEqual([]);
+  });
+
+  it("bounds both fetch and body read to Math.min(perTryMs, remainingMs) via AbortSignal.timeout", async () => {
+    const clock = makeClock();
+    const timeouts: number[] = [];
+    const controllers: AbortController[] = [];
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      timeouts.push(ms);
+      const ac = new AbortController();
+      controllers.push(ac);
+      return ac.signal;
+    });
+
+    // 1. Clamping check: attempt 1 gets 10_000, attempt 2 (after 15s) gets 5_000.
+    const clampFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(storage503("15"))
+      .mockResolvedValueOnce(okRes());
+    await requireBusOn(SIGNED_A, {
+      fetch: clampFetch,
+      now: clock.now,
+      wait: clock.wait,
+    });
+    expect(timeouts).toEqual([BUS_PING_PER_TRY_MS, 5_000]);
+
+    // 2. Stalled fetch aborts cleanly with ProbeFail.
+    timeouts.length = 0;
+    controllers.length = 0;
+    const stalledFetch = vi.fn<typeof fetch>().mockImplementation(
+      (_input, init) =>
+        new Promise((_resolve, reject) => {
+          const sig = init?.signal;
+          expect(sig).toBe(controllers[0]?.signal);
+          sig?.addEventListener("abort", () =>
+            reject(new DOMException("Timed out", "TimeoutError")),
+          );
+          controllers[0]?.abort(new DOMException("Timed out", "TimeoutError"));
+        }),
+    );
+    await expect(
+      requireBusOn(SIGNED_A, {
+        fetch: stalledFetch,
+        now: clock.now,
+        wait: clock.wait,
+      }),
+    ).rejects.toThrow(ProbeFail);
+
+    // 3. Stalled body read aborts cleanly with ProbeFail (headers arrived, body hangs).
+    timeouts.length = 0;
+    controllers.length = 0;
+    const stalledBodyFetch = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => {
+        const res = new Response(null, { status: 200 });
+        vi.spyOn(res, "text").mockImplementation(
+          () =>
+            new Promise(() => {
+              queueMicrotask(() =>
+                controllers[0]?.abort(
+                  new DOMException("Body timed out", "TimeoutError"),
+                ),
+              );
+            }),
+        );
+        return res;
+      });
+    await expect(
+      requireBusOn(SIGNED_A, {
+        fetch: stalledBodyFetch,
+        now: clock.now,
+        wait: clock.wait,
+      }),
+    ).rejects.toThrow(ProbeFail);
+  });
+
+  it.each<[string, () => Response, RegExp]>([
+    [
+      "404 bus off",
+      () => new Response("not found", { status: 404 }),
+      /^rl-busa's bus is off \(404\): STAGING_BUS_SLUGS must list it and it must have been rendered since$/,
+    ],
+    [
+      "401 unauthorized",
+      () => new Response("unauthorized", { status: 401 }),
+      /^rl-busa bus ping answered 401$/,
+    ],
+    [
+      "500 internal",
+      () => new Response("boom", { status: 500 }),
+      /^rl-busa bus ping answered 500$/,
+    ],
+    [
+      "502 bad gateway",
+      () => new Response("bad gateway", { status: 502 }),
+      /^rl-busa bus ping answered 502$/,
+    ],
+    [
+      "503 plain text",
+      () =>
+        new Response("This workspace is paused", {
+          status: 503,
+          headers: { "retry-after": "5" },
+        }),
+      /^rl-busa bus ping answered 503$/,
+    ],
+    [
+      "503 malformed JSON",
+      () =>
+        new Response("{not-json", {
+          status: 503,
+          headers: { "retry-after": "5" },
+        }),
+      /^rl-busa bus ping answered 503$/,
+    ],
+    [
+      "503 wrong error code (internal)",
+      () =>
+        new Response(JSON.stringify({ error: { code: "internal" } }), {
+          status: 503,
+          headers: { "retry-after": "5" },
+        }),
+      /^rl-busa bus ping answered 503$/,
+    ],
+    [
+      "503 wrong error code (mode_lag)",
+      () =>
+        new Response(JSON.stringify({ error: { code: "mode_lag" } }), {
+          status: 503,
+          headers: { "retry-after": "5" },
+        }),
+      /^rl-busa bus ping answered 503$/,
+    ],
+    [
+      "503 storage_unavailable missing Retry-After",
+      () => storage503(undefined),
+      /^rl-busa bus ping answered 503$/,
+    ],
+    [
+      "503 storage_unavailable empty Retry-After",
+      () => storage503(""),
+      /^rl-busa bus ping answered 503$/,
+    ],
+    [
+      "503 storage_unavailable negative Retry-After",
+      () => storage503("-5"),
+      /^rl-busa bus ping answered 503$/,
+    ],
+    [
+      "503 storage_unavailable fractional Retry-After",
+      () => storage503("1.5"),
+      /^rl-busa bus ping answered 503$/,
+    ],
+    [
+      "503 storage_unavailable garbage Retry-After",
+      () => storage503("not-a-date"),
+      /^rl-busa bus ping answered 503$/,
+    ],
+  ])("performs zero retries on %s", async (_, makeRes, re) => {
+    const clock = makeClock();
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(makeRes());
+    const err = await requireBusOn(SIGNED_A, {
+      fetch: fetchMock,
+      now: clock.now,
+      wait: clock.wait,
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(ProbeFail);
+    expect((err as Error).message).toMatch(re);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(clock.waits).toEqual([]);
+    expect(takeFileNotes()).toEqual([]);
   });
 });
