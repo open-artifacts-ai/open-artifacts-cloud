@@ -16,8 +16,9 @@ import {
   TEST_HOOKS_DEFINE,
 } from "@oa/provision";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { InfraError } from "../src/fetch-timeout.ts";
+import { InfraError, LIVE_TEST_TIMEOUT_MS } from "../src/fetch-timeout.ts";
 import { takeFileNotes } from "../src/notes.ts";
+import { AUDIENCES, MINTED_FILE, writeSecretFile } from "../src/oidc.ts";
 import {
   CF_429_MAX_WAIT_MS,
   CF_429_MIN_WAIT_MS,
@@ -27,6 +28,7 @@ import {
   HOOK_SQL_MARKERS,
   PROD_CLEAN_CODES,
   PROD_CLEAN_CONCURRENCY,
+  PROD_CLEAN_GUARD_TIMEOUT_MS,
   ProdDirty,
   prodClean,
   retryAfterMs,
@@ -39,7 +41,11 @@ import {
   PRE_PROD_GUARD,
   PRE_PROD_GUARD_REASON,
 } from "../src/report.ts";
-import { parseTargets } from "../src/targets.ts";
+import {
+  PROD_INVENTORY_OIDC_FILE,
+  parseTargets,
+  prodInventoryBearer,
+} from "../src/targets.ts";
 import { type Fake, fakeServer, json, secretDir } from "./fake.ts";
 
 const ROOT = join(import.meta.dirname, "..", "..", "..");
@@ -2433,5 +2439,164 @@ describe("REDLINE_NO_PROD=1: no production entry (#729)", () => {
       await guardProdClean({ mode: "staging", noProd: true }, check),
     ).toEqual({ level: "not-applicable", reason: NO_PROD_REASON });
     expect(check).not.toHaveBeenCalled();
+  });
+});
+
+describe("guard > prod is clean timeout & OIDC refresh across >5m release scans (Refs #990)", () => {
+  const makeJwt = (aud: string, expSec: number, jti: string) => {
+    const b64 = (v: unknown) =>
+      Buffer.from(JSON.stringify(v)).toString("base64url");
+    return `${b64({ alg: "RS256", typ: "JWT" })}.${b64({ aud, exp: expSec, jti })}.sig`;
+  };
+
+  const makeJobProbe = (jwtValue: string, mintUrl: string) => {
+    const s = secretDir({
+      REDLINE_RL_A_HOOK_KEY: "a".repeat(40),
+      REDLINE_RL_B_HOOK_KEY: "b".repeat(40),
+      REDLINE_PROD_R2_TOKEN: "r2-token",
+      REDLINE_PROD_SCRIPTS_TOKEN: "scripts-token",
+      [PROD_INVENTORY_OIDC_FILE]: jwtValue,
+    });
+    dispose.push(s.cleanup);
+    const t = (n: string, d: string) => ({
+      name: n,
+      installId: n,
+      app: `https://${n}.open-artifacts-staging.app`,
+      content: `https://${n}.open-artifacts-staging.page`,
+      testDomain: d,
+    });
+    const T = parseTargets({
+      REDLINE_PROD_ACCOUNT_ID: ACCT,
+      ACTIONS_ID_TOKEN_REQUEST_URL: mintUrl,
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "gh-actions-request-token",
+      REDLINE_TARGETS: JSON.stringify({
+        secretsDir: s.dir,
+        a: t("rl-a", "oa-redline-a.fyi"),
+        b: t("rl-b", "oa-redline-c.fyi"),
+        prod: { inventoryUrl: "https://inventory.example" },
+      }),
+    });
+    if (!T.prod) throw new Error("no prod probe");
+    return {
+      prod: T.prod,
+      secretsDir: s.dir,
+      jwtFile: join(s.dir, PROD_INVENTORY_OIDC_FILE),
+    };
+  };
+
+  it("gives only guard > prod is clean a bounded timeout above 8m 02s while keeping LIVE_TEST_TIMEOUT_MS at 180s", async () => {
+    expect(LIVE_TEST_TIMEOUT_MS).toBe(180_000);
+    expect(PROD_CLEAN_GUARD_TIMEOUT_MS).toBeGreaterThan(8 * 60_000 + 2_000);
+    expect(PROD_CLEAN_GUARD_TIMEOUT_MS).toBeLessThanOrEqual(15 * 60_000);
+
+    const cfg = (await import("../vitest.live.config.ts")).default as {
+      test: { testTimeout: number; hookTimeout: number };
+    };
+    expect(cfg.test.testTimeout).toBe(LIVE_TEST_TIMEOUT_MS);
+    expect(cfg.test.hookTimeout).toBe(LIVE_TEST_TIMEOUT_MS);
+
+    const guardSrc = readFileSync(
+      join(import.meta.dirname, "../live/guard.test.ts"),
+      "utf8",
+    );
+    const timeoutMatches = guardSrc.match(/PROD_CLEAN_GUARD_TIMEOUT_MS/g) ?? [];
+    // Imported once and passed once to the `prod is clean` case only.
+    expect(timeoutMatches).toHaveLength(2);
+    expect(guardSrc).toMatch(
+      /it\(\s*"prod is clean \(no test hooks on any prod install\)",[\s\S]*?PROD_CLEAN_GUARD_TIMEOUT_MS,\s*\);/,
+    );
+    expect(guardSrc).toContain("guardProdClean(T)");
+    expect(guardSrc).not.toContain("releaseCheck");
+  });
+
+  it("reads REDLINE_PROD_INVENTORY_OIDC fresh after a release scan when the file is atomically rotated mid-scan", async () => {
+    const w = cleanWorld();
+    publish(w, { version: "1.2.3" });
+    const { fetch } = await serve(w);
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const preScanJwt = makeJwt(AUDIENCES.prodInventory, nowSec + 300, "pre");
+    const rotatedJwt = makeJwt(AUDIENCES.prodInventory, nowSec + 900, "rot");
+    const { prod, jwtFile } = makeJobProbe(
+      preScanJwt,
+      "http://127.0.0.1:1/unused-mint",
+    );
+
+    expect(await prodInventoryBearer(prod)).toBe(preScanJwt);
+
+    let rotated = false;
+    const rotatingFetch: typeof fetch = async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (!rotated && url.includes("/r2/buckets/")) {
+        rotated = true;
+        writeSecretFile(jwtFile, rotatedJwt);
+      }
+      return fetch(input, init);
+    };
+
+    const res = await prodClean(prod, { fetch: rotatingFetch, pubkey: PUB });
+    expect(res).toEqual({ level: "pass", releases: 1, installs: 1 });
+    expect(rotated).toBe(true);
+    expect(w.inventoryAuth).toEqual([`Bearer ${rotatedJwt}`]);
+    expect(w.inventoryAuth).not.toContain(`Bearer ${preScanJwt}`);
+  });
+
+  it("re-mints an expired 5m OIDC JWT after an 8m 02s release scan and sends the fresh token to /installs", async () => {
+    const t0Ms = 1_800_000_000_000;
+    const t0Sec = Math.floor(t0Ms / 1000);
+    const preScanJwt = makeJwt(AUDIENCES.prodInventory, t0Sec + 300, "initial");
+    const refreshedJwt = makeJwt(
+      AUDIENCES.prodInventory,
+      t0Sec + 8 * 60 + 2 + 300,
+      "reminted",
+    );
+
+    let mintCalls = 0;
+    const oidc = await fakeServer((req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (
+        u.searchParams.get("audience") === AUDIENCES.prodInventory &&
+        req.headers.authorization === "bearer gh-actions-request-token"
+      ) {
+        mintCalls++;
+        return json(res, 200, { value: refreshedJwt });
+      }
+      return json(res, 400, { error: "bad_request" });
+    });
+    dispose.push(() => oidc.close());
+
+    const w = cleanWorld();
+    publish(w, { version: "1.2.3" });
+    const { fetch } = await serve(w);
+
+    vi.useFakeTimers({ toFake: ["Date"], now: t0Ms });
+    try {
+      const { prod, secretsDir, jwtFile } = makeJobProbe(
+        preScanJwt,
+        `${oidc.origin}/token`,
+      );
+      let advanced = false;
+      const slowScanFetch: typeof fetch = async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (!advanced && url.includes("/r2/buckets/")) {
+          advanced = true;
+          // Simulate the measured 8m 02s release scan exceeding the 5m OIDC TTL.
+          vi.advanceTimersByTime(8 * 60_000 + 2_000);
+        }
+        return fetch(input, init);
+      };
+
+      const res = await prodClean(prod, { fetch: slowScanFetch, pubkey: PUB });
+      expect(res).toEqual({ level: "pass", releases: 1, installs: 1 });
+      expect(advanced).toBe(true);
+      expect(mintCalls).toBe(1);
+      expect(w.inventoryAuth).toEqual([`Bearer ${refreshedJwt}`]);
+      expect(readFileSync(jwtFile, "utf8").trim()).toBe(refreshedJwt);
+      expect(readFileSync(join(secretsDir, MINTED_FILE), "utf8")).toContain(
+        `${refreshedJwt}\n`,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -87,6 +87,17 @@ const MAX_KEYS = 200_000;
 export const PROD_CLEAN_CONCURRENCY = 4;
 
 /**
+ * Per-case vitest timeout for the full `guard > prod is clean` case in
+ * `live/guard.test.ts` (Refs #990). Full historical release scans in
+ * `oa-p-releases` at `PROD_CLEAN_CONCURRENCY = 4` took 8m 02s in
+ * `prodclean-monitor` run 52428895372, exceeding `LIVE_TEST_TIMEOUT_MS`
+ * (180 s). Matches `prodclean-monitor.yml`'s 15-minute job timeout and fits
+ * cleanly inside the guard lane alongside `BUS_LANE_WORST_MS` (31m 05s) and
+ * the `redline` job's 150-minute timeout.
+ */
+export const PROD_CLEAN_GUARD_TIMEOUT_MS = 15 * 60_000;
+
+/**
  * Runs fn over every item, at most `limit` at once, in the order given. Every
  * item is run or the call throws: after the first failure nothing new starts,
  * the ones in flight finish, and one failure is thrown, by kind then index: a
