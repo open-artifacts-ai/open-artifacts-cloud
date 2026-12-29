@@ -534,6 +534,78 @@ test("1-workspace user with canCreate: false keeps production single-workspace s
   await expect(page.getByRole("heading", { name: "Log in" })).toBeVisible();
 });
 
+test("prod mode (workspaceChooser: false) after a 202 create polls plain /api/v1/signup without ?installId and opens with no installId body (#1178)", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const openBodies: unknown[] = [];
+  const pollUrls: string[] = [];
+  let pollCount = 0;
+
+  await page.route("https://opened.open-artifacts.app/**", (r) =>
+    r.fulfill({ contentType: "text/html", body: "<h1>Opened</h1>" }),
+  );
+  const violations = await mount(page, {
+    me: true,
+    workspaceChooser: false,
+    createQueued: { id: "i22222222222", slug: "prod-one" },
+    openBodies,
+    signupHandler: (url, n) => {
+      if (n === 1) return { body: { stage: "none" } };
+      pollUrls.push(`${url.pathname}${url.search}`);
+      pollCount++;
+      if (pollCount === 1) {
+        return {
+          body: {
+            stage: "creating",
+            slug: "prod-one",
+            host: "prod-one.open-artifacts.app",
+          },
+        };
+      }
+      return {
+        body: {
+          stage: "ready",
+          slug: "prod-one",
+          host: "prod-one.open-artifacts.app",
+        },
+      };
+    },
+  });
+
+  const tickPoll = async () => {
+    const res = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === "/api/v1/signup",
+    );
+    await page.clock.runFor(5000);
+    await (await res).finished();
+  };
+
+  await expect(
+    page.getByRole("heading", { name: "Choose your address" }),
+  ).toBeVisible();
+  await page.locator("#slug").fill("prod-one");
+  await page.clock.runFor(350);
+  const submit = page.getByRole("button", { name: "Create my workspace" });
+  await expect(submit).toBeEnabled();
+  await submit.click();
+
+  await expect(
+    page.getByRole("heading", { name: "Setting up prod-one" }),
+  ).toBeVisible();
+
+  await tickPoll();
+  await expect(
+    page.getByRole("heading", { name: "Setting up prod-one" }),
+  ).toBeVisible();
+  expect(openBodies).toEqual([]);
+
+  await tickPoll();
+  expect(pollUrls).toEqual(["/api/v1/signup", "/api/v1/signup"]);
+  await expect.poll(() => openBodies).toEqual([null]);
+  expect(violations).toEqual([]);
+});
+
 test("toggling between workspace chooser and Create a workspace preserves Layers animation state (paused and running)", async ({
   page,
 }) => {

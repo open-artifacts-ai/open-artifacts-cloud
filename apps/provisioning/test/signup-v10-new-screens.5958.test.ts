@@ -1470,25 +1470,50 @@ describe("multi-workspace chooser (#5958)", () => {
         installId: b2.install.id,
       });
 
-      // Even when SIGNUP_WORKSPACE_CHOOSER is off, installId is returned and ?installId scoping works.
-      const chooserOff = fakeEnv({
-        OA_ENV: "staging",
-        SIGNUPS_ENABLED: "true",
-        SIGNUP_WORKSPACE_CHOOSER: "0",
-      });
-      const pinnedOff = await call(
-        chooserOff,
-        `${SIGNUP}/api/v1/signup?installId=${b2.install.id}`,
-        { headers: { cookie } },
-      );
-      expect(pinnedOff.status).toBe(200);
-      expect(await pinnedOff.json()).toEqual({
-        gate: "allowed",
-        stage: "creating",
-        slug: "ws-two",
-        host: `ws-two.${APP}`,
-        installId: b2.install.id,
-      });
+      // When SIGNUP_WORKSPACE_CHOOSER is off OR STAGING_MULTI_WORKSPACE is off on staging,
+      // GET /api/v1/signup ignores ?installId= (including invalid) and omits installId.
+      for (const disabledEnv of [
+        fakeEnv({
+          OA_ENV: "staging",
+          SIGNUPS_ENABLED: "true",
+          SIGNUP_WORKSPACE_CHOOSER: "0",
+          STAGING_MULTI_WORKSPACE: "1",
+        }),
+        fakeEnv({
+          OA_ENV: "staging",
+          SIGNUPS_ENABLED: "true",
+          SIGNUP_WORKSPACE_CHOOSER: "1",
+          STAGING_MULTI_WORKSPACE: "0",
+        }),
+      ]) {
+        const latestOff = await call(
+          disabledEnv,
+          `${SIGNUP}/api/v1/signup?installId=${b2.install.id}`,
+          { headers: { cookie } },
+        );
+        expect(latestOff.status).toBe(200);
+        const latestBody = (await latestOff.json()) as Record<string, unknown>;
+        expect(latestBody).toEqual({
+          gate: "allowed",
+          stage: "ready",
+          slug: "ws-three",
+          host: `ws-three.${APP}`,
+        });
+        expect("installId" in latestBody).toBe(false);
+
+        const invalidOff = await call(
+          disabledEnv,
+          `${SIGNUP}/api/v1/signup?installId=invalid`,
+          { headers: { cookie } },
+        );
+        expect(invalidOff.status).toBe(200);
+        expect(await invalidOff.json()).toEqual({
+          gate: "allowed",
+          stage: "ready",
+          slug: "ws-three",
+          host: `ws-three.${APP}`,
+        });
+      }
 
       // Once ws2 becomes ready, pinned poll returns ws2 (ready) with ws2's installId.
       await markReady(b2.job.id, b2.install.id, "ws-two", "g-pin-owner");
@@ -1539,6 +1564,85 @@ describe("multi-workspace chooser (#5958)", () => {
         );
         expect(r.status, bad).toBe(400);
         expect(await r.json()).toEqual({ error: "bad_request" });
+      }
+    });
+
+    it("keeps production GET /api/v1/signup unchanged after a 202 create: omits installId and ignores ?installId= with 200", async () => {
+      for (const flags of [
+        {},
+        { SIGNUP_WORKSPACE_CHOOSER: "1", STAGING_MULTI_WORKSPACE: "1" },
+      ] as const) {
+        await resetDb();
+        const e = fakeEnv({
+          OA_ENV: "prod",
+          SIGNUPS_ENABLED: "true",
+          ...flags,
+        });
+        const { sid, cookie } = await signInGoogle(e, {
+          sub: "g-prod-parity",
+          email: "parity@acme.com",
+          aud: BROKER_GOOGLE_CLIENT_ID.prod,
+        });
+
+        const created = await createWorkspace(
+          e,
+          sid,
+          "prod-one",
+          "su-req-prod-parity-00001",
+        );
+        expect(created.status).toBe(202);
+        const createdBody = (await created.json()) as {
+          job: { id: string };
+          install: { id: string; slug: string };
+        };
+
+        const expectedQueued = {
+          gate: "allowed",
+          stage: "queued",
+          slug: "prod-one",
+          host: `prod-one.${APP}`,
+        };
+        for (const query of [
+          "",
+          "?installId=invalid",
+          "?installId=",
+          "?installId=i00000000000",
+          `?installId=${createdBody.install.id}`,
+        ]) {
+          const res = await call(e, `${SIGNUP}/api/v1/signup${query}`, {
+            headers: { cookie },
+          });
+          expect(res.status, query || "plain").toBe(200);
+          const body = (await res.json()) as Record<string, unknown>;
+          expect(body, query || "plain").toEqual(expectedQueued);
+          expect("installId" in body, query || "plain").toBe(false);
+        }
+
+        await markReady(
+          createdBody.job.id,
+          createdBody.install.id,
+          "prod-one",
+          "g-prod-parity",
+        );
+        const expectedReady = {
+          gate: "allowed",
+          stage: "ready",
+          slug: "prod-one",
+          host: `prod-one.${APP}`,
+        };
+        for (const query of [
+          "",
+          "?installId=invalid",
+          "?installId=i00000000000",
+        ]) {
+          const res = await call(e, `${SIGNUP}/api/v1/signup${query}`, {
+            headers: { cookie },
+          });
+          expect(res.status, `ready:${query || "plain"}`).toBe(200);
+          const body = (await res.json()) as Record<string, unknown>;
+          expect(body, `ready:${query || "plain"}`).toEqual(expectedReady);
+          expect("installId" in body, `ready:${query || "plain"}`).toBe(false);
+        }
       }
     });
   });
