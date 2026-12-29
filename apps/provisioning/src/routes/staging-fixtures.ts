@@ -27,9 +27,9 @@ import {
   VERIFIED,
 } from "../../../scheduler/src/provapi/fixture-registry.js";
 import {
+  ensureFixtures,
   policyFor,
   readLive,
-  reconcileFixtures,
 } from "../../../scheduler/src/provapi/fixture-roles.js";
 import {
   earlierAttempt,
@@ -261,7 +261,11 @@ async function repairs(a: Caller, target: string, now: number) {
       if (item.attempts >= 2) continue;
       // Wait for the isolated Worker to catch up without reserving a slug
       // or interrupting the published role. Never fall back to dedicated.
-      if (shared && (await a.env.REDLINE_TASKS?.version()) !== target) continue;
+      if (
+        shared &&
+        (await a.env.REDLINE_TASKS?.version().catch(() => null)) !== target
+      )
+        continue;
       const body = CreateInstallSchema.parse({
         requestId: `fixture-create-${item.install_id}-${generation}`,
         slug,
@@ -413,9 +417,10 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
     if (revision !== undefined && set.revision !== revision)
       return pending(db, r, now);
     // Ordinary release preparation never waits for a singleton upgrade.
-    // The nightly still needs live proof of the retained bus pair.
+    // The nightly still needs live proof of the retained bus pair, owned by
+    // the routeless scheduler (never probed from this same-zone Worker).
     if (suite === "nightly" && action !== "acquire") {
-      const state = await reconcileFixtures(env, now);
+      const state = await ensureFixtures(env, now);
       if (state === "blocked" || state === "observe")
         return { status: "blocked" };
       await repairs(a, target, now);
@@ -430,6 +435,13 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
       if (completed && !earlierAttempt(r, completed.run_id))
         return selectSet(db, r, now, "prepare");
     }
+    // Never create nightly run workspaces when the isolated Worker is behind.
+    if (
+      !runs &&
+      env.REDLINE_SHARED_ROLES === "1" &&
+      (await env.REDLINE_TASKS?.version().catch(() => null)) !== target
+    )
+      return { status: "blocked" };
     for (const role of suite === "candidate"
       ? (["rl-a"] as const)
       : (["rl-a", "rl-b"] as const)) {
@@ -462,15 +474,10 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
     );
   }
   if (action === "prepare" || action === "recovery") {
-    const state = await reconcileFixtures(env, now);
+    const state = await ensureFixtures(env, now);
     if (state === "blocked" || state === "observe") return { status: state };
     await repairs(a, target, now);
-    if (
-      parsed.data.wait &&
-      suite === "candidate" &&
-      env.JOB_WAIT &&
-      state !== "ready"
-    ) {
+    if (parsed.data.wait && suite === "candidate" && env.JOB_WAIT) {
       const job = await db
         .prepare(`SELECT j.id,j.updated_at FROM jobs j JOIN staging_fixtures f ON j.install_id=f.install_id
         WHERE j.status IN ('queued','running') AND f.role_state IN ('retained','preparing')
@@ -484,5 +491,10 @@ export async function fixtureRoute(a: Caller, raw: unknown): Promise<Snapshot> {
     }
     return selectSet(db, r, Date.now(), "prepare");
   }
+  if (
+    env.REDLINE_SHARED_ROLES === "1" &&
+    (await env.REDLINE_TASKS?.version().catch(() => null)) !== target
+  )
+    return { status: "blocked" };
   return selectSet(db, r, now, action, { revision });
 }

@@ -424,21 +424,32 @@ async function prepareOne(
   return changes.every((r) => r.meta.changes === 1) ? b : null;
 }
 
-export async function reconcileFixtures(
+type SetupResult =
+  | { status: "blocked" | "observe" }
+  | {
+      status: "active";
+      target: string;
+      isolated: boolean;
+      required: Set<Role>;
+      set: RoleSet;
+      active: Bindings;
+    };
+
+async function setupFixtures(
   env: FixtureEnv,
   now: number,
-  options: { probe?: Probe; manifest?: unknown } = {},
-): Promise<Activity> {
+  options: { manifest?: unknown } = {},
+): Promise<SetupResult> {
   const target = env.CF_VERSION_METADATA?.tag?.replace(/^v(?=\d)/, "");
   if (
     env.OA_ENV !== "staging" ||
     !stable(target) ||
     env.CF_VERSION_METADATA?.tag !== "v" + target
   )
-    return "blocked";
+    return { status: "blocked" };
   const db = env.PLATFORM_DB;
   const mode = await fixtureMode(db, target);
-  if (mode === "blocked") return mode;
+  if (mode === "blocked") return { status: mode };
   const isolated = env.REDLINE_SHARED_RUNS === "1";
   let required: Set<Role>;
   try {
@@ -467,11 +478,47 @@ export async function reconcileFixtures(
       required.size,
       results.filter((i) => i.version === target).length,
     );
-    return mode;
+    return { status: mode };
   }
   const set = await targetSet(db, target, now);
-  if (!set) return "blocked";
+  if (!set) return { status: "blocked" };
   const active = checkSet(set.bindings, new Set());
+  return { status: "active", target, isolated, required, set, active };
+}
+
+// DB-only setup + role enrollment for zone-routed callers (oa-s-provisioning).
+// Never issues public /healthz probes or invalidates scheduler-owned proofs.
+export async function ensureFixtures(
+  env: FixtureEnv,
+  now: number,
+  options: { manifest?: unknown } = {},
+): Promise<"blocked" | "observe" | "active"> {
+  const setup = await setupFixtures(env, now, options);
+  if (setup.status !== "active") return setup.status;
+  const db = env.PLATFORM_DB;
+  await Promise.all(
+    roles.map(async (role) => {
+      if (!setup.active[role] && setup.required.has(role)) {
+        try {
+          await enroll(db, role, now);
+        } catch {
+          console.warn("staging fixture enrollment failed", role);
+        }
+      }
+    }),
+  );
+  return "active";
+}
+
+export async function reconcileFixtures(
+  env: FixtureEnv,
+  now: number,
+  options: { probe?: Probe; manifest?: unknown } = {},
+): Promise<Activity> {
+  const setup = await setupFixtures(env, now, options);
+  if (setup.status !== "active") return setup.status;
+  const db = env.PLATFORM_DB;
+  const { target, isolated, required, set, active } = setup;
   const selected: Bindings = {};
   let complete = true;
   const prepare = async (role: Role) => {
