@@ -155,6 +155,11 @@
           "entrypoint": "SharingEvidence"
         },
         {
+          "binding": "PLATFORM_FLAGS",
+          "service": "oa-s-provisioner",
+          "entrypoint": "PlatformFlags"
+        },
+        {
           "binding": "ADMIN_OBSERVABILITY",
           "service": "oa-s-provisioner",
           "entrypoint": "AdminObservability"
@@ -363,6 +368,11 @@
           "binding": "SHARING_EVIDENCE",
           "service": "oa-p-provisioner",
           "entrypoint": "SharingEvidence"
+        },
+        {
+          "binding": "PLATFORM_FLAGS",
+          "service": "oa-p-provisioner",
+          "entrypoint": "PlatformFlags"
         },
         {
           "binding": "ADMIN_OBSERVABILITY",

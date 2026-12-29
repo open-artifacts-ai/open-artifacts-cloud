@@ -120,6 +120,8 @@ export interface Env {
   MEMBER_STORE_KEY?: string;
   /** Staging only. Returns h1 values only while sharing.cross_instance is enabled. */
   SHARING_EVIDENCE?: { hashes(addresses: string[]): Promise<string[] | null> };
+  /** Read-only Quonfig platform flags RPC on oa-<p>-provisioner (cloud #1175). */
+  PLATFORM_FLAGS?: { paidMultiWorkspace(): Promise<boolean> };
   /** Internal platform observability & consent-based support-access RPC on oa-<p>-provisioner (cloud #1132). */
   ADMIN_OBSERVABILITY?: import("@oa/provision/telemetry").AdminObservabilityRpc;
   /** Secret: HMAC key that signs and verifies opt-out tokens. Unset: 503. */

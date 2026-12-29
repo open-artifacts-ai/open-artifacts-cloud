@@ -31,6 +31,7 @@ describe("entrypoint", () => {
       "GatewayMemberHash",
       "JobWait",
       "ManageInstall",
+      "PlatformFlags",
       "ProvisionInstall",
       "ProvisionerRpc",
       "RedlineWakeConfig",
@@ -69,6 +70,10 @@ describe("entrypoint", () => {
     expect(
       Object.getOwnPropertyNames(entry.GatewayMemberHash.prototype),
     ).toEqual(["constructor", "hashEmail"]);
+    expect(Object.getOwnPropertyNames(entry.PlatformFlags.prototype)).toEqual([
+      "constructor",
+      "paidMultiWorkspace",
+    ]);
     expect(
       Object.getOwnPropertyNames(entry.AdminObservability.prototype),
     ).toEqual([

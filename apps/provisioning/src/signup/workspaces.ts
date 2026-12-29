@@ -1,15 +1,23 @@
 import { googleEvidenceStrong, normalizeEmail } from "@oa/auth-core";
+import { billingTiersOf } from "../billing-tiers.js";
 import type { Env } from "../env.js";
-import { isTestUser, stagingMultiWorkspaceEnabled } from "../facts.js";
+import {
+  isTestUser,
+  paidMultiWorkspaceEnabled,
+  stagingMultiWorkspaceEnabled,
+} from "../facts.js";
 import type { Principal } from "../principal.js";
 import { liveClaim } from "../routes/create.js";
 import { checkInviteClaimable } from "../routes/referrals.js";
 import { stores } from "../routes/sharing-home.js";
 import { admission } from "./gate.js";
+import { everClaimedTrial } from "./paid-intents.js";
 
 // Multi-workspace chooser lookup for signup.<app> (open-artifacts#5958,
 // DoR dq3Yp4PywsnN2wrB v8 `choose`). Only authenticated signup users reach
 // this endpoint; fail closed (404) unless SIGNUP_WORKSPACE_CHOOSER === "1".
+
+export type SignupWorkspaceTier = "solo" | "team" | "business" | null;
 
 export interface SignupWorkspace {
   installId: string;
@@ -18,6 +26,7 @@ export interface SignupWorkspace {
   host: string;
   status: "active" | "paused";
   owned: boolean;
+  tier?: SignupWorkspaceTier;
 }
 
 type DbRow = {
@@ -25,6 +34,7 @@ type DbRow = {
   slug: string;
   app_host: string;
   serving_mode: string;
+  tier: string | null;
 };
 
 /** Clean human display name from a workspace slug when no display name is stored in platform DB. */
@@ -39,7 +49,7 @@ export function workspaceDisplayName(slug: string): string {
 // Ownership precedence matches routes/reads.ts: lifecycle owner_sub wins when
 // present; historical self-serve signup owner_sub applies only when lifecycle
 // owner_sub is absent. Suspended installs are never shown as paused.
-const OWNED_SQL = `SELECT i.id, i.slug, i.app_host, l.serving_mode
+const OWNED_SQL = `SELECT i.id, i.slug, i.app_host, l.serving_mode, l.tier
 FROM installs i
 JOIN install_lifecycle l ON l.install_id = i.id
 WHERE COALESCE(
@@ -54,7 +64,7 @@ WHERE COALESCE(
   AND l.serving_mode IN ('serving', 'paused')
 ORDER BY i.slug LIMIT 50`;
 
-const MEMBER_SQL = `SELECT i.id, i.slug, i.app_host, l.serving_mode
+const MEMBER_SQL = `SELECT i.id, i.slug, i.app_host, l.serving_mode, l.tier
 FROM member_index m
 JOIN installs i ON i.id = m.install_id
 JOIN install_lifecycle l ON l.install_id = i.id
@@ -69,16 +79,20 @@ ORDER BY i.slug LIMIT 50`;
 const statusOf = (r: DbRow): "active" | "paused" =>
   r.serving_mode === "paused" ? "paused" : "active";
 
-/**
- * Lists every non-deleted, non-suspended active or paused workspace the
- * signed-in signup user owns or (for Google sessions with strong mailbox
- * evidence) actively belongs to via member_index.
- */
-export async function listSignupWorkspaces(
+const normalizeWorkspaceTier = (
+  tier: string | null | undefined,
+): SignupWorkspaceTier =>
+  tier === "solo" || tier === "team" || tier === "business" ? tier : null;
+
+async function listSignupWorkspacesWithProvisionedTier(
   env: Env,
   p: Principal,
-): Promise<SignupWorkspace[]> {
+): Promise<{
+  workspaces: SignupWorkspace[];
+  provisioned: Map<string, string | null>;
+}> {
   const byId = new Map<string, SignupWorkspace>();
+  const provisioned = new Map<string, string | null>();
 
   if (p.sub) {
     const owned = await env.PLATFORM_DB.prepare(OWNED_SQL)
@@ -93,6 +107,7 @@ export async function listSignupWorkspaces(
         status: statusOf(r),
         owned: true,
       });
+      provisioned.set(r.id, r.tier);
     }
   }
 
@@ -120,17 +135,32 @@ export async function listSignupWorkspaces(
           status: statusOf(r),
           owned: false,
         });
+        provisioned.set(r.id, r.tier);
       }
     }
   }
 
-  return [...byId.values()]
+  const workspaces = [...byId.values()]
     .sort((a, b) => {
       if (a.status !== b.status) return a.status === "active" ? -1 : 1;
       if (a.owned !== b.owned) return a.owned ? -1 : 1;
       return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
     })
     .slice(0, 50);
+
+  return { workspaces, provisioned };
+}
+
+/**
+ * Lists every non-deleted, non-suspended active or paused workspace the
+ * signed-in signup user owns or (for Google sessions with strong mailbox
+ * evidence) actively belongs to via member_index.
+ */
+export async function listSignupWorkspaces(
+  env: Env,
+  p: Principal,
+): Promise<SignupWorkspace[]> {
+  return (await listSignupWorkspacesWithProvisionedTier(env, p)).workspaces;
 }
 
 export async function signupWorkspacesResponse(
@@ -138,13 +168,19 @@ export async function signupWorkspacesResponse(
   p: Principal,
   inviteCode?: string | null,
 ): Promise<Response> {
+  const paidMultiWorkspace = await paidMultiWorkspaceEnabled(env);
+  const testUser = isTestUser(p, env);
   const skipClaimLimit =
-    stagingMultiWorkspaceEnabled(env) && !isTestUser(p, env);
-  const [workspaces, hasClaim, adm] = await Promise.all([
-    listSignupWorkspaces(env, p),
-    p.sub && !skipClaimLimit ? liveClaim(env, p.sub) : Promise.resolve(false),
-    admission(env, p),
-  ]);
+    (stagingMultiWorkspaceEnabled(env) || paidMultiWorkspace) && !testUser;
+  const [{ workspaces, provisioned }, hasClaim, adm, claimedTrial] =
+    await Promise.all([
+      listSignupWorkspacesWithProvisionedTier(env, p),
+      p.sub && !skipClaimLimit ? liveClaim(env, p.sub) : Promise.resolve(false),
+      admission(env, p),
+      paidMultiWorkspace && p.sub
+        ? everClaimedTrial(env, p.sub)
+        : Promise.resolve(false),
+    ]);
   let admitted = adm === "admitted";
   const code = (inviteCode ?? "").trim();
   if (
@@ -163,8 +199,27 @@ export async function signupWorkspacesResponse(
     admitted = check.ok;
   }
   const canCreate = p.emailVerified !== false && admitted && !hasClaim;
+
+  if (!paidMultiWorkspace) {
+    return Response.json(
+      { workspaces, canCreate },
+      { headers: { "cache-control": "no-store" } },
+    );
+  }
+
+  const tiers = await billingTiersOf(
+    env,
+    workspaces.map((w) => w.installId),
+    provisioned,
+  );
+  const enriched: SignupWorkspace[] = workspaces.map((w) => ({
+    ...w,
+    tier: normalizeWorkspaceTier(tiers.get(w.installId)?.billingTier),
+  }));
+  const ownedCount = workspaces.filter((w) => w.owned).length;
+  const trialEligible = Boolean(p.sub) && !claimedTrial;
   return Response.json(
-    { workspaces, canCreate },
+    { workspaces: enriched, canCreate, trialEligible, ownedCount },
     { headers: { "cache-control": "no-store" } },
   );
 }

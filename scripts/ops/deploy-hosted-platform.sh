@@ -1391,6 +1391,15 @@ case "$target" in
       SHARING_DECLARED=1
       expect "$S" '[.result.bindings[] | select(.name == "SHARING_EVIDENCE") | "\(.type) \(.service) \(.entrypoint)"] | join(",")' "service oa-$P-provisioner SharingEvidence" "SHARING_EVIDENCE"
     fi
+    PLATFORM_FLAGS_DECLARED=""
+    platform_flags="$(committed provisioning platform-flags)" ||
+      { echo "can't read provisioning's committed PLATFORM_FLAGS binding" >&2; exit 1; }
+    if [ -n "$platform_flags" ] && [ "$platform_flags" != null ]; then
+      [ "$(jq -r '.service' <<< "$platform_flags")" = "oa-$P-provisioner" ] ||
+        { echo "the tag's provisioning PLATFORM_FLAGS binding is not oa-$P-provisioner; refusing" >&2; exit 1; }
+      PLATFORM_FLAGS_DECLARED=1
+      expect "$S" '[.result.bindings[] | select(.name == "PLATFORM_FLAGS") | "\(.type) \(.service) \(.entrypoint)"] | join(",")' "service oa-$P-provisioner PlatformFlags" "PLATFORM_FLAGS"
+    fi
     ADMIN_OBS_DECLARED=""
     admin_obs="$(committed provisioning admin-observability)" ||
       { echo "can't read provisioning's committed ADMIN_OBSERVABILITY binding" >&2; exit 1; }
@@ -1402,7 +1411,7 @@ case "$target" in
     fi
     shared_service "$S" SHARED_SIGNUPS provisioner SharedSignups
     redline_bound "$S" provisioning
-    names_are "$S" "$(jq -r --arg ttl "$ttl_binding" --arg shared "${SHARED:+SHARED_SIGNUPS}" --arg s "${SHARING_DECLARED:+SHARING_EVIDENCE}" --arg ao "${ADMIN_OBS_DECLARED:+ADMIN_OBSERVABILITY}" --arg b "${BILLING_DECLARED:+BILLING}" --arg w "${WELCOME_DECLARED:+WELCOME_EMAIL}" --arg r "${REG_DECLARED:+BROKER_REGISTRY}" --arg j "${JOBWAIT_DECLARED:+JOB_WAIT}" --arg rl "$REDLINE_NAMES" '([.[].name, "ASSETS", "AUTH_BROKER", "CF_VERSION_METADATA", "MANAGE_INSTALL", "OAUTH_KV", "PLATFORM_DB", "PROVISIONER", "PROVISION_INSTALL", "SIGNUPS"] + (if $ttl == "" then [] else [$ttl] end) + (if $shared == "" then [] else [$shared] end) + (if $s == "" then [] else [$s] end) + (if $ao == "" then [] else [$ao] end) + (if $b == "" then [] else [$b] end) + (if $w == "" then [] else [$w] end) + (if $r == "" then [] else [$r] end) + (if $j == "" then [] else [$j] end) + ($rl | split(","))) | sort | join(",")' <<< "$want")"
+    names_are "$S" "$(jq -r --arg ttl "$ttl_binding" --arg shared "${SHARED:+SHARED_SIGNUPS}" --arg s "${SHARING_DECLARED:+SHARING_EVIDENCE}" --arg pf "${PLATFORM_FLAGS_DECLARED:+PLATFORM_FLAGS}" --arg ao "${ADMIN_OBS_DECLARED:+ADMIN_OBSERVABILITY}" --arg b "${BILLING_DECLARED:+BILLING}" --arg w "${WELCOME_DECLARED:+WELCOME_EMAIL}" --arg r "${REG_DECLARED:+BROKER_REGISTRY}" --arg j "${JOBWAIT_DECLARED:+JOB_WAIT}" --arg rl "$REDLINE_NAMES" '([.[].name, "ASSETS", "AUTH_BROKER", "CF_VERSION_METADATA", "MANAGE_INSTALL", "OAUTH_KV", "PLATFORM_DB", "PROVISIONER", "PROVISION_INSTALL", "SIGNUPS"] + (if $ttl == "" then [] else [$ttl] end) + (if $shared == "" then [] else [$shared] end) + (if $s == "" then [] else [$s] end) + (if $pf == "" then [] else [$pf] end) + (if $ao == "" then [] else [$ao] end) + (if $b == "" then [] else [$b] end) + (if $w == "" then [] else [$w] end) + (if $r == "" then [] else [$r] end) + (if $j == "" then [] else [$j] end) + ($rl | split(","))) | sort | join(",")' <<< "$want")"
     if [ "$env" = prod ]; then
       oidc="$(jq -r '[.result.bindings[] | select(.name | startswith("OIDC_")) | .name] | join(",")' <<< "$S")"
       [ -z "$oidc" ] || { echo "prod $W binds $oidc; prod has no OIDC principal" >&2; exit 1; }

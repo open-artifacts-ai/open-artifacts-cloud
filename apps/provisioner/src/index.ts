@@ -7,6 +7,7 @@ export { AdminObservability } from "./admin-observability.js";
 export { GatewayMemberHash } from "./gateway-member-hash.js";
 export { JobWait } from "./job-wait.js";
 export { ManageInstall } from "./manage.js";
+export { PlatformFlags } from "./platform-flags-rpc.js";
 export { ProvisionerRpc } from "./rpc.js";
 export { SharingEvidence } from "./sharing-evidence.js";
 export {

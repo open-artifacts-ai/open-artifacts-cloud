@@ -327,6 +327,26 @@ export function committedSharingEvidence(
 }
 
 /**
+ * The env block's PLATFORM_FLAGS service binding (provisioning's read-only
+ * Quonfig platform flags RPC on the provisioner's PlatformFlags), or null
+ * when absent.
+ */
+export function committedPlatformFlags(
+  src: string,
+  env: Env,
+): { service: string; entrypoint: string | null } | null {
+  const b = (block(src, env).services ?? []).filter(
+    (x) => x.binding === "PLATFORM_FLAGS",
+  );
+  if (b.length === 0) return null;
+  if (b.length > 1) throw new Error("more than one PLATFORM_FLAGS binding");
+  return {
+    service: String(b[0]?.service ?? ""),
+    entrypoint: b[0]?.entrypoint === undefined ? null : String(b[0].entrypoint),
+  };
+}
+
+/**
  * The env block's ADMIN_OBSERVABILITY service binding (provisioning's and
  * scheduler's internal observability RPC on the provisioner's
  * AdminObservability), or null when absent.
@@ -464,7 +484,7 @@ if (
   const [file, env, what] = process.argv.slice(2);
   if (!file || (env !== "staging" && env !== "prod") || !what) {
     console.error(
-      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod dedicated|dispatcher|shared-only|vars|ratelimits|alert-pins|signups|billing|login|redline|sharing-evidence|admin-observability|job-wait|consumers|producers|migration-tag|observability|docs-preview",
+      "usage: wrangler-env.ts <wrangler.jsonc> staging|prod dedicated|dispatcher|shared-only|vars|ratelimits|alert-pins|signups|billing|login|redline|sharing-evidence|platform-flags|admin-observability|job-wait|consumers|producers|migration-tag|observability|docs-preview",
     );
     process.exit(2);
   }
@@ -499,6 +519,7 @@ if (
           : [];
     else if (what === "sharing-evidence")
       out = committedSharingEvidence(src, env);
+    else if (what === "platform-flags") out = committedPlatformFlags(src, env);
     else if (what === "admin-observability")
       out = committedAdminObservability(src, env);
     else if (what === "job-wait")

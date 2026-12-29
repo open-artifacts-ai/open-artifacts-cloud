@@ -27,7 +27,11 @@ import {
 import { billingTiersOf } from "../billing-tiers.js";
 import type { Env } from "../env.js";
 import { ApiError } from "../errors.js";
-import { factsOf, isFixtureSlugRefused } from "../facts.js";
+import {
+  factsOf,
+  isFixtureSlugRefused,
+  paidMultiWorkspaceEnabled,
+} from "../facts.js";
 import { limit as rateLimit } from "../limits.js";
 import {
   CreatedCursor,
@@ -62,6 +66,7 @@ import {
   stagingRequest,
 } from "../services/jobs.js";
 import { redactAuditEntry } from "../services/pii.js";
+import { hasActivePaidSlugHold } from "../signup/paid-intents.js";
 import type { HandlerArgs } from "./handlers.js";
 import type { RouteResult } from "./invoke.js";
 
@@ -429,6 +434,12 @@ export async function checkSlug(a: HandlerArgs): Promise<RouteResult> {
       a.principal.kind === "user" ? (a.principal.sub ?? null) : null,
     );
     if (held !== "free") status = held;
+    else if (
+      (await paidMultiWorkspaceEnabled(a.env)) &&
+      (await hasActivePaidSlugHold(a.env, slug, Date.now()))
+    ) {
+      status = "taken";
+    }
   }
   return ok({ slug, status } satisfies { slug: string; status: string });
 }

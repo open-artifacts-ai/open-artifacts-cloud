@@ -18,6 +18,7 @@ import { OPTOUT_PATHS, optout } from "./routes/optouts.js";
 import { REFERRAL_GATE_PATHS, referralGate } from "./routes/referral-gate.js";
 import { flushReferralCredits } from "./routes/referrals.js";
 import { authorizeSharing, sweepSharing } from "./routes/sharing.js";
+import { expireStalePaidIntents } from "./signup/paid-intents.js";
 
 export type { Env } from "./env.js";
 
@@ -86,5 +87,17 @@ export default {
     ctx.waitUntil(sweepSharing(env, ctl.scheduledTime));
     ctx.waitUntil(flushReferralCredits(env, ctl.scheduledTime).then(() => {}));
     ctx.waitUntil(sweepOAuthClientsAll(env, ctl.scheduledTime).then(() => {}));
+    ctx.waitUntil(
+      expireStalePaidIntents(env, ctl.scheduledTime)
+        .then((expired) => {
+          if (expired > 0) console.log("paid_intents_expired", { expired });
+        })
+        .catch((e) => {
+          console.error(
+            "paid_intents_expire_failed",
+            e instanceof Error ? e.name : typeof e,
+          );
+        }),
+    );
   },
 } satisfies ExportedHandler<Env>;

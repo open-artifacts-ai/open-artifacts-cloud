@@ -132,6 +132,11 @@ describe("wrangler.jsonc", () => {
             entrypoint: "SharingEvidence",
           },
           {
+            binding: "PLATFORM_FLAGS",
+            service: `${p}provisioner`,
+            entrypoint: "PlatformFlags",
+          },
+          {
             binding: "ADMIN_OBSERVABILITY",
             service: `${p}provisioner`,
             entrypoint: "AdminObservability",
