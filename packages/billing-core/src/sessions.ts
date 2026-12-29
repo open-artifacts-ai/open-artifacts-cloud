@@ -826,8 +826,11 @@ export async function retrieveCheckoutSession(
 /**
  * Lists Checkout Sessions for a Stripe Customer (newest first) so paid-signup
  * retries can recover a session created before a lost reply. Preserves
- * Stripe's explicit `has_more` boolean (`null` when absent/non-boolean) so
- * callers can positively verify list completeness before inferring absence.
+ * Stripe's explicit `has_more` boolean (`null` when absent/non-boolean),
+ * `rawCount` (`raw.data.length` BEFORE skipping malformed entries or entries
+ * missing a valid non-empty string `id`), and `empty` (`true` iff
+ * `rawCount === 0 && has_more === false`) so callers can positively verify
+ * list absence before inferring that no session exists.
  */
 export async function listCheckoutSessionsForCustomer(
   input: { customerId: string; limit?: number },
@@ -835,6 +838,8 @@ export async function listCheckoutSessionsForCustomer(
 ): Promise<{
   data: Record<string, unknown>[];
   has_more: boolean | null;
+  rawCount: number;
+  empty: boolean;
 }> {
   const customerId = check(CUSTOMER, "customerId", input.customerId);
   const limit = input.limit ?? 10;
@@ -847,14 +852,23 @@ export async function listCheckoutSessionsForCustomer(
     null,
     null,
   );
-  const data = out?.data;
-  if (!Array.isArray(data)) throw new StripeApiError(status, "bad_answer");
+  const raw = out?.data;
+  if (!Array.isArray(raw)) throw new StripeApiError(status, "bad_answer");
+  const rawCount = raw.length;
+  const hasMore = typeof out?.has_more === "boolean" ? out.has_more : null;
+  const data = raw.filter(
+    (item): item is Record<string, unknown> =>
+      typeof item === "object" &&
+      item !== null &&
+      !Array.isArray(item) &&
+      typeof (item as { id?: unknown }).id === "string" &&
+      (item as { id: string }).id.trim().length > 0,
+  );
   return {
-    data: data.filter(
-      (item): item is Record<string, unknown> =>
-        typeof item === "object" && item !== null && !Array.isArray(item),
-    ),
-    has_more: typeof out?.has_more === "boolean" ? out.has_more : null,
+    data,
+    has_more: hasMore,
+    rawCount,
+    empty: rawCount === 0 && hasMore === false,
   };
 }
 

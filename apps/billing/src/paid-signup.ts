@@ -807,7 +807,8 @@ async function handleOpenCheckoutReplay(
 
 type PendingSessionRecovery =
   | { kind: "handled"; result: CreatePaidSignupCheckoutResult }
-  | { kind: "not_found"; listComplete: boolean };
+  | { kind: "empty" }
+  | { kind: "uncertain" };
 
 async function tryRecoverPendingSession(
   env: PaidSignupEnv,
@@ -827,13 +828,16 @@ async function tryRecoverPendingSession(
     sessionMatchesRow(rowWithCustomer, s, { requireStoredSessionId: false }),
   );
   if (!found) {
-    const allOwnedByCustomer = list.data.every(
-      (s) => typeof s.customer === "string" && s.customer === customerId,
-    );
-    return {
-      kind: "not_found",
-      listComplete: list.has_more === false && allOwnedByCustomer,
-    };
+    // Only a genuinely empty, complete raw list (rawCount === 0 &&
+    // has_more === false) proves no Checkout Session exists for this dedicated
+    // per-intent customer. Any non-empty raw list without a valid matching
+    // session (e.g., null entry, object missing `id`, foreign customer's
+    // session, or malformed item) or incomplete list is uncertain and must fail
+    // closed.
+    if (list.rawCount === 0 && list.has_more === false) {
+      return { kind: "empty" };
+    }
+    return { kind: "uncertain" };
   }
 
   const now = Date.now();
@@ -1086,7 +1090,7 @@ export async function operatorCreatePaidSignupCheckout(
     const persistedExpiresAtSec = Math.floor(row.expires_at / 1000);
     const remainingSec = persistedExpiresAtSec - Math.floor(Date.now() / 1000);
     let checkedList = false;
-    let listComplete = false;
+    let listConfirmedEmpty = false;
     const runRecovery =
       async (): Promise<CreatePaidSignupCheckoutResult | null> => {
         checkedList = true;
@@ -1097,7 +1101,10 @@ export async function operatorCreatePaidSignupCheckout(
           cfg,
         );
         if (recovery.kind === "handled") return recovery.result;
-        listComplete = recovery.listComplete;
+        if (recovery.kind === "uncertain") {
+          return { ok: false, error: "unavailable" };
+        }
+        listConfirmedEmpty = true;
         return null;
       };
     if (hadCustomerBefore || remainingSec < STRIPE_MIN_CHECKOUT_TTL_SEC) {
@@ -1113,7 +1120,7 @@ export async function operatorCreatePaidSignupCheckout(
         const recovered = await runRecovery();
         if (recovered) return recovered;
       }
-      if (!listComplete) {
+      if (!listConfirmedEmpty) {
         return { ok: false, error: "unavailable" };
       }
       await env.BILLING_DB.prepare(MARK_PENDING_EXPIRED_SQL)

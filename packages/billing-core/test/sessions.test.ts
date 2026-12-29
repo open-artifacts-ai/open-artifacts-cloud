@@ -1152,7 +1152,7 @@ describe("Checkout line-item verification (#1089)", () => {
 });
 
 describe("listCheckoutSessionsForCustomer", () => {
-  it("lists sessions with has_more for a customer and rejects invalid customerId, limit, or non-array data", async () => {
+  it("lists sessions with has_more, rawCount, and empty for a customer and rejects invalid customerId, limit, or non-array data", async () => {
     const { seen, f } = fake({
       data: [{ id: "cs_test_1", status: "open" }],
       has_more: false,
@@ -1164,11 +1164,21 @@ describe("listCheckoutSessionsForCustomer", () => {
     expect(list).toEqual({
       data: [{ id: "cs_test_1", status: "open" }],
       has_more: false,
+      rawCount: 1,
+      empty: false,
     });
     expect(seen[0]?.url).toBe(
       "https://api.stripe.com/v1/checkout/sessions?customer=cus_List1&limit=10",
     );
     expect(seen[0]?.init.method).toBe("GET");
+
+    const genuineEmpty = fake({ data: [], has_more: false });
+    expect(
+      await listCheckoutSessionsForCustomer(
+        { customerId: "cus_List1" },
+        { secretKey: KEY, fetch: genuineEmpty.f },
+      ),
+    ).toEqual({ data: [], has_more: false, rawCount: 0, empty: true });
 
     const more = fake({ data: [], has_more: true });
     expect(
@@ -1176,7 +1186,7 @@ describe("listCheckoutSessionsForCustomer", () => {
         { customerId: "cus_List1" },
         { secretKey: KEY, fetch: more.f },
       ),
-    ).toEqual({ data: [], has_more: true });
+    ).toEqual({ data: [], has_more: true, rawCount: 0, empty: false });
 
     const missingHasMore = fake({ data: [] });
     expect(
@@ -1184,7 +1194,37 @@ describe("listCheckoutSessionsForCustomer", () => {
         { customerId: "cus_List1" },
         { secretKey: KEY, fetch: missingHasMore.f },
       ),
-    ).toEqual({ data: [], has_more: null });
+    ).toEqual({ data: [], has_more: null, rawCount: 0, empty: false });
+
+    const nullEntry = fake({ data: [null], has_more: false });
+    expect(
+      await listCheckoutSessionsForCustomer(
+        { customerId: "cus_List1" },
+        { secretKey: KEY, fetch: nullEntry.f },
+      ),
+    ).toEqual({ data: [], has_more: false, rawCount: 1, empty: false });
+
+    const missingId = fake({
+      data: [{ customer: "cus_List1", status: "open" }],
+      has_more: false,
+    });
+    expect(
+      await listCheckoutSessionsForCustomer(
+        { customerId: "cus_List1" },
+        { secretKey: KEY, fetch: missingId.f },
+      ),
+    ).toEqual({ data: [], has_more: false, rawCount: 1, empty: false });
+
+    const emptyId = fake({
+      data: [{ id: "   ", customer: "cus_List1", status: "open" }],
+      has_more: false,
+    });
+    expect(
+      await listCheckoutSessionsForCustomer(
+        { customerId: "cus_List1" },
+        { secretKey: KEY, fetch: emptyId.f },
+      ),
+    ).toEqual({ data: [], has_more: false, rawCount: 1, empty: false });
 
     for (const bad of [
       { customerId: "not_a_cus" },

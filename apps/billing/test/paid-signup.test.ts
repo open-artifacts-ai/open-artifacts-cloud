@@ -3534,4 +3534,204 @@ describe("Audit R2/R3 findings: strict subscription evidence & async payment lif
       terminal: true,
     });
   });
+
+  it("Audit R4 #1a: lost Checkout POST reply -> retry at +90s with open session missing id stays pending_checkout (terminal: false) and later valid retry transitions to checkout_open", async () => {
+    const intentId = "intent_r4_missing_id";
+    const customerId = "cus_R4MissingId1";
+    const sessionId = "cs_test_R4MissingId1";
+    const checkoutUrl = `https://checkout.stripe.com/c/pay/${sessionId}`;
+    const req = validReq({ intentId });
+
+    // 1. Initial attempt creates customer, loses Checkout POST reply
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      if (method === "POST" && url.pathname === "/v1/customers") {
+        return Response.json({ id: customerId });
+      }
+      if (method === "POST" && url.pathname === "/v1/checkout/sessions") {
+        throw new Error("lost reply after Stripe created session");
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+    expect(await rpc().createPaidSignupCheckout(req)).toEqual({
+      ok: false,
+      error: "unavailable",
+    });
+    vi.restoreAllMocks();
+
+    // 2. Retry at +90s (<1,800s left) gets has_more: false with 1 open object missing `id`
+    vi.advanceTimersByTime(90_000);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({
+        data: [
+          {
+            customer: customerId,
+            status: "open",
+            url: checkoutUrl,
+            metadata: { kind: "paid_signup", intent_id: intentId },
+          },
+        ],
+        has_more: false,
+      }),
+    );
+    expect(await rpc().createPaidSignupCheckout(req)).toEqual({
+      ok: false,
+      error: "unavailable",
+    });
+    expect(await paidSignupRow(intentId)).toMatchObject({
+      status: "pending_checkout",
+      stripe_checkout_session_id: null,
+    });
+    expect(await rpc().getPaidSignupStatus(intentId)).toMatchObject({
+      ok: true,
+      status: "pending_checkout",
+      terminal: false,
+    });
+    vi.restoreAllMocks();
+
+    // 3. Subsequent retry once Stripe returns the valid `id` succeeds and transitions to checkout_open
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({
+        data: [
+          {
+            id: sessionId,
+            customer: customerId,
+            status: "open",
+            url: checkoutUrl,
+            metadata: { kind: "paid_signup", intent_id: intentId },
+          },
+        ],
+        has_more: false,
+      }),
+    );
+    const recovered = await rpc().createPaidSignupCheckout(req);
+    expect(recovered).toMatchObject({
+      ok: true,
+      checkoutUrl,
+      expiresAt: (NOW_SEC + 1860) * 1000,
+    });
+    expect(await paidSignupRow(intentId)).toMatchObject({
+      status: "checkout_open",
+      stripe_checkout_session_id: sessionId,
+      checkout_url: checkoutUrl,
+    });
+  });
+
+  it("Audit R4 #1b: lost Checkout POST reply -> retry at +90s with data: [null] stays pending_checkout (terminal: false) and later valid retry transitions to checkout_open", async () => {
+    const intentId = "intent_r4_null_entry";
+    const customerId = "cus_R4NullEntry1";
+    const sessionId = "cs_test_R4NullEntry1";
+    const checkoutUrl = `https://checkout.stripe.com/c/pay/${sessionId}`;
+    const req = validReq({ intentId });
+
+    // 1. Initial attempt creates customer, loses Checkout POST reply
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      if (method === "POST" && url.pathname === "/v1/customers") {
+        return Response.json({ id: customerId });
+      }
+      if (method === "POST" && url.pathname === "/v1/checkout/sessions") {
+        throw new Error("lost reply after Stripe created session");
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+    expect(await rpc().createPaidSignupCheckout(req)).toEqual({
+      ok: false,
+      error: "unavailable",
+    });
+    vi.restoreAllMocks();
+
+    // 2. Retry at +90s (<1,800s left) gets has_more: false, data: [null]
+    vi.advanceTimersByTime(90_000);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({
+        data: [null],
+        has_more: false,
+      }),
+    );
+    expect(await rpc().createPaidSignupCheckout(req)).toEqual({
+      ok: false,
+      error: "unavailable",
+    });
+    expect(await paidSignupRow(intentId)).toMatchObject({
+      status: "pending_checkout",
+      stripe_checkout_session_id: null,
+    });
+    expect(await rpc().getPaidSignupStatus(intentId)).toMatchObject({
+      ok: true,
+      status: "pending_checkout",
+      terminal: false,
+    });
+    vi.restoreAllMocks();
+
+    // 3. Subsequent retry with the valid session succeeds and transitions to checkout_open
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({
+        data: [
+          {
+            id: sessionId,
+            customer: customerId,
+            status: "open",
+            url: checkoutUrl,
+            metadata: { kind: "paid_signup", intent_id: intentId },
+          },
+        ],
+        has_more: false,
+      }),
+    );
+    const recovered = await rpc().createPaidSignupCheckout(req);
+    expect(recovered).toMatchObject({
+      ok: true,
+      checkoutUrl,
+      expiresAt: (NOW_SEC + 1860) * 1000,
+    });
+    expect(await paidSignupRow(intentId)).toMatchObject({
+      status: "checkout_open",
+      stripe_checkout_session_id: sessionId,
+      checkout_url: checkoutUrl,
+    });
+  });
+
+  it("Audit R4 #1c: genuine empty list (data: [], has_more: false) at +90s transitions pending_checkout -> expired (terminal: true)", async () => {
+    const intentId = "intent_r4_genuine_empty";
+    const customerId = "cus_R4Empty1";
+    const req = validReq({ intentId });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      if (method === "POST" && url.pathname === "/v1/customers") {
+        return Response.json({ id: customerId });
+      }
+      if (method === "POST" && url.pathname === "/v1/checkout/sessions") {
+        throw new Error("network failure before Stripe created session");
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+    expect(await rpc().createPaidSignupCheckout(req)).toEqual({
+      ok: false,
+      error: "unavailable",
+    });
+    vi.restoreAllMocks();
+
+    vi.advanceTimersByTime(90_000);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ data: [], has_more: false }),
+    );
+    expect(await rpc().createPaidSignupCheckout(req)).toEqual({
+      ok: false,
+      error: "expired",
+    });
+    expect(await paidSignupRow(intentId)).toMatchObject({
+      status: "expired",
+      stripe_checkout_session_id: null,
+    });
+    expect(await rpc().getPaidSignupStatus(intentId)).toMatchObject({
+      ok: true,
+      status: "expired",
+      terminal: true,
+    });
+  });
 });
