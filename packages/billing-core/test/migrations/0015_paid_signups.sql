@@ -18,7 +18,7 @@ CREATE TABLE paid_signups (
   stripe_checkout_session_id TEXT UNIQUE,
   checkout_url TEXT,
   stripe_subscription_id TEXT,
-  status TEXT NOT NULL CHECK (status IN ('pending_checkout', 'checkout_open', 'paid', 'bound', 'expired', 'cancelled')),
+  status TEXT NOT NULL CHECK (status IN ('pending_checkout', 'checkout_open', 'payment_pending', 'paid', 'bound', 'expired', 'cancelled', 'failed')),
   install_id TEXT UNIQUE,
   card_fingerprint_hash TEXT,
   price_id TEXT,

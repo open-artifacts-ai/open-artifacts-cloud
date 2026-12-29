@@ -16,6 +16,7 @@ import billing, {
   type BindPaidSignupInstallAssignment,
   type CreatePaidSignupCheckoutInput,
   type Env,
+  isTerminalPaidSignupStatus,
 } from "../src/index.js";
 import { hashCardFingerprint } from "../src/paid-signup.js";
 
@@ -91,11 +92,15 @@ function validSubscriptionObj(opts: {
   seatCount: number;
   status?: string;
   trialEnd?: number | null;
+  omitTrialEnd?: boolean;
   fingerprint?: string;
   priceId?: string;
   unitAmount?: number;
   currency?: string;
-  intervalCount?: number;
+  intervalCount?: number | null;
+  omitIntervalCount?: boolean;
+  hasMore?: boolean;
+  omitHasMore?: boolean;
   items?: unknown[];
 }) {
   const defaultPriceId =
@@ -114,11 +119,35 @@ function validSubscriptionObj(opts: {
       : opts.interval === "month"
         ? 1000
         : 10000;
-  return {
+  const recurring: Record<string, unknown> = {
+    interval: opts.interval,
+    usage_type: "licensed",
+  };
+  if (!opts.omitIntervalCount) {
+    recurring.interval_count =
+      opts.intervalCount === undefined ? 1 : opts.intervalCount;
+  }
+  const itemsObj: Record<string, unknown> = {
+    data: opts.items ?? [
+      {
+        quantity: opts.seatCount,
+        price: {
+          id: opts.priceId ?? defaultPriceId,
+          unit_amount: opts.unitAmount ?? defaultAmount,
+          currency: opts.currency ?? "usd",
+          billing_scheme: "per_unit",
+          recurring,
+        },
+      },
+    ],
+  };
+  if (!opts.omitHasMore) {
+    itemsObj.has_more = opts.hasMore ?? false;
+  }
+  const sub: Record<string, unknown> = {
     id: opts.id,
     customer: opts.customer,
     status: opts.status ?? "active",
-    trial_end: opts.trialEnd ?? null,
     current_period_end: PERIOD_END_SEC,
     ...(opts.fingerprint
       ? {
@@ -128,25 +157,12 @@ function validSubscriptionObj(opts: {
           },
         }
       : {}),
-    items: {
-      data: opts.items ?? [
-        {
-          quantity: opts.seatCount,
-          price: {
-            id: opts.priceId ?? defaultPriceId,
-            unit_amount: opts.unitAmount ?? defaultAmount,
-            currency: opts.currency ?? "usd",
-            billing_scheme: "per_unit",
-            recurring: {
-              interval: opts.interval,
-              interval_count: opts.intervalCount ?? 1,
-              usage_type: "licensed",
-            },
-          },
-        },
-      ],
-    },
+    items: itemsObj,
   };
+  if (!opts.omitTrialEnd) {
+    sub.trial_end = opts.trialEnd ?? null;
+  }
+  return sub;
 }
 
 async function signedWebhook(
@@ -709,9 +725,15 @@ describe("BillingOperatorRpc.createPaidSignupCheckout", () => {
     expect((await paidSignupRow(req.intentId))?.status).toBe("expired");
   });
 
-  it("Audit repro #6: refuses reuse of cancelled, expired, paid, bound, and pending-async sessions on retry", async () => {
-    // 1) Terminal DB states refuse reuse without calling Stripe
-    for (const status of ["cancelled", "expired", "paid", "bound"] as const) {
+  it("Audit repro #6: refuses reuse of cancelled, expired, failed, paid, bound, and pending-async sessions on retry", async () => {
+    // 1) Terminal & settled DB states refuse reuse without calling Stripe
+    for (const status of [
+      "cancelled",
+      "expired",
+      "failed",
+      "paid",
+      "bound",
+    ] as const) {
       const intentId = `intent_term_${status}`;
       await db
         .prepare(
@@ -731,7 +753,7 @@ describe("BillingOperatorRpc.createPaidSignupCheckout", () => {
       vi.restoreAllMocks();
     }
 
-    // 2) Open DB row whose Stripe session is complete + unpaid (pending async) -> payment_pending
+    // 2) Open DB row whose Stripe session is complete + unpaid (pending async) -> transitions to payment_pending and refuses reuse
     const asyncReq = validReq({ intentId: "intent_async_reuse" });
     mockCheckoutCreation({
       customerId: "cus_AsyncReuse1",
@@ -755,8 +777,17 @@ describe("BillingOperatorRpc.createPaidSignupCheckout", () => {
       error: "payment_pending",
     });
     expect((await paidSignupRow(asyncReq.intentId))?.status).toBe(
-      "checkout_open",
+      "payment_pending",
     );
+    vi.restoreAllMocks();
+
+    // Subsequent retry while payment_pending refuses reuse without calling Stripe
+    const pendingSpy = vi.spyOn(globalThis, "fetch");
+    expect(await rpc().createPaidSignupCheckout(asyncReq)).toEqual({
+      ok: false,
+      error: "payment_pending",
+    });
+    expect(pendingSpy).not.toHaveBeenCalled();
     vi.restoreAllMocks();
 
     // 3) Open DB row whose Stripe session expired -> marks expired and refuses reuse
@@ -855,6 +886,7 @@ describe("Stripe webhooks for paid_signup", () => {
     type?:
       | "checkout.session.completed"
       | "checkout.session.async_payment_succeeded"
+      | "checkout.session.async_payment_failed"
       | "checkout.session.expired";
     livemode?: boolean;
     intentId?: string;
@@ -862,19 +894,24 @@ describe("Stripe webhooks for paid_signup", () => {
     sessionId?: string;
     subscription?: string | null;
     paymentStatus?: string;
+    sessionStatus?: string;
     kind?: string;
+    created?: number;
   }) =>
     JSON.stringify({
       id: opts.id,
       object: "event",
       type: opts.type ?? "checkout.session.completed",
       livemode: opts.livemode ?? false,
-      created: NOW_SEC,
+      created: opts.created ?? NOW_SEC,
       data: {
         object: {
           id: opts.sessionId ?? "cs_test_WhPaid001",
           object: "checkout.session",
           mode: "subscription",
+          ...(opts.sessionStatus === undefined
+            ? {}
+            : { status: opts.sessionStatus }),
           customer: opts.customer ?? "cus_WhPaid001",
           ...(opts.subscription === null
             ? {}
@@ -977,6 +1014,7 @@ describe("Stripe webhooks for paid_signup", () => {
     expect(status).toEqual({
       ok: true,
       status: "paid",
+      terminal: false,
       tier: "solo",
       interval: "month",
       seatCount: 1,
@@ -1075,6 +1113,7 @@ describe("Stripe webhooks for paid_signup", () => {
     const cases: {
       name: string;
       paymentStatus?: string;
+      expectedStatus?: string;
       sub?: Record<string, unknown>;
     }[] = [
       {
@@ -1209,6 +1248,12 @@ describe("Stripe webhooks for paid_signup", () => {
       {
         name: "pending_async_payment_unpaid",
         paymentStatus: "unpaid",
+        expectedStatus: "payment_pending",
+        sub: {
+          id: "sub_BadAsync",
+          customer: "cus_BadCase",
+          status: "incomplete",
+        },
       },
     ];
 
@@ -1217,6 +1262,7 @@ describe("Stripe webhooks for paid_signup", () => {
       const customerId = `cus_BadCase${idx}`;
       const sessionId = `cs_test_BadCase${idx}`;
       const subId = `sub_BadCase${idx}`;
+      const expectedStatus = c.expectedStatus ?? "checkout_open";
       await seedOpenCheckout(
         intentId,
         "solo",
@@ -1255,7 +1301,7 @@ describe("Stripe webhooks for paid_signup", () => {
       );
       expect(res.status, c.name).toBe(200);
       expect((await paidSignupRow(intentId))?.status, `webhook:${c.name}`).toBe(
-        "checkout_open",
+        expectedStatus,
       );
       vi.restoreAllMocks();
 
@@ -1279,7 +1325,8 @@ describe("Stripe webhooks for paid_signup", () => {
       });
       expect(rec, `reconcile:${c.name}`).toMatchObject({
         ok: true,
-        status: "checkout_open",
+        status: expectedStatus,
+        terminal: false,
       });
       vi.restoreAllMocks();
     }
@@ -1309,6 +1356,11 @@ describe("Stripe webhooks for paid_signup", () => {
     );
     expect(r1.status).toBe(200);
     expect((await paidSignupRow("intent_exp_open"))?.status).toBe("expired");
+    expect(await rpc().getPaidSignupStatus("intent_exp_open")).toMatchObject({
+      ok: true,
+      status: "expired",
+      terminal: true,
+    });
 
     // Seed a paid row and send a delayed expired event -> must stay 'paid'
     const paidRef = await seedOpenCheckout(
@@ -1555,6 +1607,7 @@ describe("BillingOperatorRpc.getPaidSignupStatus", () => {
     expect(openStatus).toEqual({
       ok: true,
       status: "checkout_open",
+      terminal: false,
       tier: "team",
       interval: "year",
       seatCount: 4,
@@ -1608,13 +1661,14 @@ describe("BillingOperatorRpc.getPaidSignupStatus", () => {
       reconcile: true,
     });
     expect(seenUrls).toEqual([
-      "/v1/checkout/sessions/cs_test_Rec001",
+      "/v1/checkout/sessions/cs_test_Rec001?expand[]=subscription",
       "/v1/subscriptions/sub_Rec001?expand[]=default_payment_method&expand[]=items.data.price",
     ]);
     const expectedHash = await hashCardFingerprint(RAW_FP, SECRET);
     expect(reconciled).toEqual({
       ok: true,
       status: "paid",
+      terminal: false,
       tier: "team",
       interval: "year",
       seatCount: 4,
@@ -1650,7 +1704,7 @@ describe("BillingOperatorRpc.getPaidSignupStatus", () => {
     );
     expect(
       await rpc().getPaidSignupStatus("intent_rec_exp1", { reconcile: true }),
-    ).toMatchObject({ ok: true, status: "expired" });
+    ).toMatchObject({ ok: true, status: "expired", terminal: true });
 
     expect(await rpc().getPaidSignupStatus("intent_missing_999")).toEqual({
       ok: false,
@@ -2160,5 +2214,735 @@ describe("BillingOperatorRpc.bindPaidSignupInstall", () => {
         assignment,
       ),
     ).toEqual({ ok: false, error: "bad_request" });
+  });
+});
+
+describe("Audit R2/R3 findings: strict subscription evidence & async payment lifecycle", () => {
+  async function openIntent(opts: {
+    intentId: string;
+    customerId: string;
+    sessionId: string;
+    tier?: "solo" | "team";
+    interval?: "month" | "year";
+    seatCount?: number;
+  }): Promise<string> {
+    mockCheckoutCreation({
+      customerId: opts.customerId,
+      sessionId: opts.sessionId,
+      sessionUrl: `https://checkout.stripe.com/c/pay/${opts.sessionId}`,
+    });
+    const created = await rpc().createPaidSignupCheckout(
+      validReq({
+        intentId: opts.intentId,
+        tier: opts.tier ?? "solo",
+        interval: opts.interval ?? "month",
+        seatCount: opts.seatCount ?? 1,
+      }),
+    );
+    expect(created.ok).toBe(true);
+    vi.restoreAllMocks();
+    if (!created.ok) throw new Error("expected ok");
+    return created.billingRef;
+  }
+
+  const makeCheckoutWebhook = (opts: {
+    id: string;
+    type:
+      | "checkout.session.completed"
+      | "checkout.session.async_payment_succeeded"
+      | "checkout.session.async_payment_failed"
+      | "checkout.session.expired";
+    intentId: string;
+    customer: string;
+    sessionId: string;
+    subscription?: string | null;
+    paymentStatus?: string;
+    sessionStatus?: string;
+    livemode?: boolean;
+    createdSec?: number;
+  }) =>
+    JSON.stringify({
+      id: opts.id,
+      object: "event",
+      type: opts.type,
+      livemode: opts.livemode ?? false,
+      created: opts.createdSec ?? Math.floor(Date.now() / 1000),
+      data: {
+        object: {
+          id: opts.sessionId,
+          object: "checkout.session",
+          mode: "subscription",
+          status: opts.sessionStatus ?? "complete",
+          customer: opts.customer,
+          ...(opts.subscription === null
+            ? {}
+            : { subscription: opts.subscription }),
+          payment_status: opts.paymentStatus ?? "paid",
+          currency: "usd",
+          metadata: {
+            kind: "paid_signup",
+            intent_id: opts.intentId,
+            slug: "acme-studio",
+            tier: "solo",
+            interval: "month",
+            seat_count: "1",
+          },
+        },
+      },
+    });
+
+  it("Finding 1: refuses incomplete subscription evidence (interval_count omitted/null, items.has_more true/omitted, trial_end omitted) across webhook, reconcile, and pre-bind", async () => {
+    const variants: {
+      name: string;
+      build: (id: string, customer: string) => Record<string, unknown>;
+    }[] = [
+      {
+        name: "interval_count_omitted",
+        build: (id, customer) =>
+          validSubscriptionObj({
+            id,
+            customer,
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+            omitIntervalCount: true,
+          }),
+      },
+      {
+        name: "interval_count_null",
+        build: (id, customer) =>
+          validSubscriptionObj({
+            id,
+            customer,
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+            intervalCount: null,
+          }),
+      },
+      {
+        name: "items_has_more_true",
+        build: (id, customer) =>
+          validSubscriptionObj({
+            id,
+            customer,
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+            hasMore: true,
+          }),
+      },
+      {
+        name: "items_has_more_omitted",
+        build: (id, customer) =>
+          validSubscriptionObj({
+            id,
+            customer,
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+            omitHasMore: true,
+          }),
+      },
+      {
+        name: "trial_end_omitted",
+        build: (id, customer) =>
+          validSubscriptionObj({
+            id,
+            customer,
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+            omitTrialEnd: true,
+          }),
+      },
+    ];
+
+    for (const [idx, variant] of variants.entries()) {
+      const intentId = `intent_inc_${idx}_${variant.name.slice(0, 10)}`;
+      const customerId = `cus_IncEv${idx}`;
+      const sessionId = `cs_test_IncEv${idx}`;
+      const subId = `sub_IncEv${idx}`;
+      const billingRef = await openIntent({
+        intentId,
+        customerId,
+        sessionId,
+      });
+      const incompleteSub = variant.build(subId, customerId);
+
+      // Path 1: Signed checkout.session.completed webhook -> refused, NOT marked 'paid'
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        Response.json(incompleteSub),
+      );
+      const whRes = await callFetch(
+        await signedWebhook(
+          makeCheckoutWebhook({
+            id: `evt_IncWh_${idx}`,
+            type: "checkout.session.completed",
+            intentId,
+            customer: customerId,
+            sessionId,
+            subscription: subId,
+            paymentStatus: "paid",
+          }),
+        ),
+      );
+      expect(whRes.status, `webhook:${variant.name}`).toBe(200);
+      expect(
+        (await paidSignupRow(intentId))?.status,
+        `webhook_status:${variant.name}`,
+      ).toBe("checkout_open");
+      vi.restoreAllMocks();
+
+      // Path 2: Direct getPaidSignupStatus({ reconcile: true }) -> refused, NOT marked 'paid'
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const u = new URL(String(input));
+        if (u.pathname === `/v1/checkout/sessions/${sessionId}`) {
+          return Response.json({
+            id: sessionId,
+            status: "complete",
+            payment_status: "paid",
+            customer: customerId,
+            subscription: subId,
+            metadata: { kind: "paid_signup", intent_id: intentId },
+          });
+        }
+        return Response.json(incompleteSub);
+      });
+      const rec = await rpc().getPaidSignupStatus(intentId, {
+        reconcile: true,
+      });
+      expect(rec, `reconcile:${variant.name}`).toMatchObject({
+        ok: true,
+        status: "checkout_open",
+        terminal: false,
+      });
+      vi.restoreAllMocks();
+
+      // Path 3: Valid initial payment reaches 'paid', then pre-bind read returns
+      // incomplete evidence -> bindPaidSignupInstall fails closed with zero tiers rows!
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        Response.json(
+          validSubscriptionObj({
+            id: subId,
+            customer: customerId,
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+          }),
+        ),
+      );
+      const validWh = await callFetch(
+        await signedWebhook(
+          makeCheckoutWebhook({
+            id: `evt_IncValid_${idx}`,
+            type: "checkout.session.completed",
+            intentId,
+            customer: customerId,
+            sessionId,
+            subscription: subId,
+            paymentStatus: "paid",
+          }),
+        ),
+      );
+      expect(validWh.status).toBe(200);
+      expect((await paidSignupRow(intentId))?.status).toBe("paid");
+      vi.restoreAllMocks();
+
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        Response.json(incompleteSub),
+      );
+      const bindRes = await rpc().bindPaidSignupInstall(intentId, INSTALL_A, {
+        slug: "acme-studio",
+        ownerSub: "sub_user_001",
+        billingRef,
+      });
+      expect(bindRes, `prebind:${variant.name}`).toEqual({
+        ok: false,
+        error: "subscription_inactive",
+      });
+      expect(await tierRow(INSTALL_A), `tiers:${variant.name}`).toBeNull();
+      expect(
+        await paidSignupRow(intentId),
+        `post_refused_bind:${variant.name}`,
+      ).toMatchObject({
+        status: "paid",
+        install_id: null,
+      });
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("Finding 2a: isTerminalPaidSignupStatus returns true ONLY for expired, cancelled, and failed", () => {
+    expect(isTerminalPaidSignupStatus("pending_checkout")).toBe(false);
+    expect(isTerminalPaidSignupStatus("checkout_open")).toBe(false);
+    expect(isTerminalPaidSignupStatus("payment_pending")).toBe(false);
+    expect(isTerminalPaidSignupStatus("paid")).toBe(false);
+    expect(isTerminalPaidSignupStatus("bound")).toBe(false);
+    expect(isTerminalPaidSignupStatus("expired")).toBe(true);
+    expect(isTerminalPaidSignupStatus("cancelled")).toBe(true);
+    expect(isTerminalPaidSignupStatus("failed")).toBe(true);
+  });
+
+  it("Finding 2b: unpaid checkout at +30m transitions to payment_pending (terminal: false), refuses retry with payment_pending, and delayed async_payment_succeeded at +36m marks paid and binds cleanly", async () => {
+    // 1) Webhook path: checkout completes unpaid at +30m -> payment_pending
+    const intentWh = "intent_async_wh_ok1";
+    const billingRefWh = await openIntent({
+      intentId: intentWh,
+      customerId: "cus_AsyncWhOk1",
+      sessionId: "cs_test_AsyncWhOk1",
+    });
+
+    vi.advanceTimersByTime(30 * 60_000);
+    const t30Sec = Math.floor(Date.now() / 1000);
+
+    const unpaidWh = await callFetch(
+      await signedWebhook(
+        makeCheckoutWebhook({
+          id: "evt_AsyncUnpaid30m",
+          type: "checkout.session.completed",
+          intentId: intentWh,
+          customer: "cus_AsyncWhOk1",
+          sessionId: "cs_test_AsyncWhOk1",
+          subscription: "sub_AsyncWhOk1",
+          paymentStatus: "unpaid",
+          sessionStatus: "complete",
+          createdSec: t30Sec,
+        }),
+        { ts: t30Sec },
+      ),
+    );
+    expect(unpaidWh.status).toBe(200);
+    expect((await paidSignupRow(intentWh))?.status).toBe("payment_pending");
+    expect(await rpc().getPaidSignupStatus(intentWh)).toMatchObject({
+      ok: true,
+      status: "payment_pending",
+      terminal: false,
+      paidAt: null,
+    });
+
+    // Retry createPaidSignupCheckout while payment_pending -> { ok: false, error: "payment_pending" }
+    const noStripe = vi.spyOn(globalThis, "fetch");
+    expect(
+      await rpc().createPaidSignupCheckout(validReq({ intentId: intentWh })),
+    ).toEqual({
+      ok: false,
+      error: "payment_pending",
+    });
+    expect(noStripe).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+
+    // Direct reconcile while still unpaid & incomplete keeps payment_pending (terminal: false)
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({
+        id: "cs_test_AsyncWhOk1",
+        status: "complete",
+        payment_status: "unpaid",
+        customer: "cus_AsyncWhOk1",
+        subscription: {
+          id: "sub_AsyncWhOk1",
+          customer: "cus_AsyncWhOk1",
+          status: "incomplete",
+        },
+        metadata: { kind: "paid_signup", intent_id: intentWh },
+      }),
+    );
+    expect(
+      await rpc().getPaidSignupStatus(intentWh, { reconcile: true }),
+    ).toMatchObject({
+      ok: true,
+      status: "payment_pending",
+      terminal: false,
+    });
+    vi.restoreAllMocks();
+
+    // Delayed signed checkout.session.async_payment_succeeded at +36m -> paid (terminal: false)
+    vi.advanceTimersByTime(6 * 60_000);
+    const t36Sec = Math.floor(Date.now() / 1000);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json(
+        validSubscriptionObj({
+          id: "sub_AsyncWhOk1",
+          customer: "cus_AsyncWhOk1",
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+        }),
+      ),
+    );
+    const okWh = await callFetch(
+      await signedWebhook(
+        makeCheckoutWebhook({
+          id: "evt_AsyncPaid36m",
+          type: "checkout.session.async_payment_succeeded",
+          intentId: intentWh,
+          customer: "cus_AsyncWhOk1",
+          sessionId: "cs_test_AsyncWhOk1",
+          subscription: "sub_AsyncWhOk1",
+          paymentStatus: "paid",
+          sessionStatus: "complete",
+          createdSec: t36Sec,
+        }),
+        { ts: t36Sec },
+      ),
+    );
+    expect(okWh.status).toBe(200);
+    expect(await rpc().getPaidSignupStatus(intentWh)).toMatchObject({
+      ok: true,
+      status: "paid",
+      terminal: false,
+      paidAt: t36Sec * 1000,
+    });
+    vi.restoreAllMocks();
+
+    // Binds cleanly into tiers
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const u = new URL(String(input));
+      if (
+        (init?.method ?? "GET") === "GET" &&
+        u.pathname === "/v1/subscriptions/sub_AsyncWhOk1"
+      ) {
+        return Response.json(
+          validSubscriptionObj({
+            id: "sub_AsyncWhOk1",
+            customer: "cus_AsyncWhOk1",
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+          }),
+        );
+      }
+      return Response.json({
+        id: u.pathname.endsWith("cus_AsyncWhOk1")
+          ? "cus_AsyncWhOk1"
+          : "sub_AsyncWhOk1",
+      });
+    });
+    expect(
+      await rpc().bindPaidSignupInstall(intentWh, INSTALL_A, {
+        slug: "acme-studio",
+        ownerSub: "sub_user_001",
+        billingRef: billingRefWh,
+      }),
+    ).toEqual({ ok: true, tier: "solo", status: "active" });
+    expect(await rpc().getPaidSignupStatus(intentWh)).toMatchObject({
+      ok: true,
+      status: "bound",
+      terminal: false,
+      installId: INSTALL_A,
+    });
+    vi.restoreAllMocks();
+
+    // 2) Direct reconcile path: unpaid checkout -> payment_pending, then later paid -> paid
+    const intentRec = "intent_async_rec_ok1";
+    await openIntent({
+      intentId: intentRec,
+      customerId: "cus_AsyncRecOk1",
+      sessionId: "cs_test_AsyncRecOk1",
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({
+        id: "cs_test_AsyncRecOk1",
+        status: "complete",
+        payment_status: "unpaid",
+        customer: "cus_AsyncRecOk1",
+        subscription: {
+          id: "sub_AsyncRecOk1",
+          customer: "cus_AsyncRecOk1",
+          status: "incomplete",
+        },
+        metadata: { kind: "paid_signup", intent_id: intentRec },
+      }),
+    );
+    expect(
+      await rpc().getPaidSignupStatus(intentRec, { reconcile: true }),
+    ).toMatchObject({
+      ok: true,
+      status: "payment_pending",
+      terminal: false,
+    });
+    vi.restoreAllMocks();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname === "/v1/checkout/sessions/cs_test_AsyncRecOk1") {
+        return Response.json({
+          id: "cs_test_AsyncRecOk1",
+          status: "complete",
+          payment_status: "paid",
+          customer: "cus_AsyncRecOk1",
+          subscription: "sub_AsyncRecOk1",
+          metadata: { kind: "paid_signup", intent_id: intentRec },
+        });
+      }
+      return Response.json(
+        validSubscriptionObj({
+          id: "sub_AsyncRecOk1",
+          customer: "cus_AsyncRecOk1",
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+        }),
+      );
+    });
+    expect(
+      await rpc().getPaidSignupStatus(intentRec, { reconcile: true }),
+    ).toMatchObject({
+      ok: true,
+      status: "paid",
+      terminal: false,
+    });
+  });
+
+  it("Finding 2c: async_payment_failed webhook & reconcile detect failed (terminal: true), honor livemode, and never regress paid/bound", async () => {
+    // 1) Signed async_payment_failed from payment_pending -> failed (terminal: true)
+    const intentFail = "intent_async_fail_wh1";
+    const failRef = await openIntent({
+      intentId: intentFail,
+      customerId: "cus_AsyncFailWh1",
+      sessionId: "cs_test_AsyncFailWh1",
+    });
+    await db
+      .prepare(
+        "UPDATE paid_signups SET status = 'payment_pending' WHERE intent_id = ?1",
+      )
+      .bind(intentFail)
+      .run();
+
+    // Livemode mismatch ignored without modifying DB
+    const wrongMode = await callFetch(
+      await signedWebhook(
+        makeCheckoutWebhook({
+          id: "evt_AsyncFailWrongMode",
+          type: "checkout.session.async_payment_failed",
+          intentId: intentFail,
+          customer: "cus_AsyncFailWh1",
+          sessionId: "cs_test_AsyncFailWh1",
+          subscription: "sub_AsyncFailWh1",
+          paymentStatus: "unpaid",
+          livemode: true,
+        }),
+      ),
+      baseEnv({ OA_ENV: "staging" }),
+    );
+    expect(wrongMode.status).toBe(200);
+    expect((await paidSignupRow(intentFail))?.status).toBe("payment_pending");
+
+    // Matching signed async_payment_failed transitions payment_pending -> failed
+    const failWh = await callFetch(
+      await signedWebhook(
+        makeCheckoutWebhook({
+          id: "evt_AsyncFail1",
+          type: "checkout.session.async_payment_failed",
+          intentId: intentFail,
+          customer: "cus_AsyncFailWh1",
+          sessionId: "cs_test_AsyncFailWh1",
+          subscription: "sub_AsyncFailWh1",
+          paymentStatus: "unpaid",
+        }),
+      ),
+    );
+    expect(failWh.status).toBe(200);
+    expect(await rpc().getPaidSignupStatus(intentFail)).toMatchObject({
+      ok: true,
+      status: "failed",
+      terminal: true,
+    });
+    expect(
+      await rpc().createPaidSignupCheckout(validReq({ intentId: intentFail })),
+    ).toEqual({ ok: false, error: "invalid_state" });
+    expect(
+      await rpc().bindPaidSignupInstall(intentFail, INSTALL_A, {
+        slug: "acme-studio",
+        ownerSub: "sub_user_001",
+        billingRef: failRef,
+      }),
+    ).toEqual({ ok: false, error: "not_paid" });
+
+    // 2) async_payment_failed NEVER regresses 'paid' or 'bound'
+    const intentPaid = "intent_async_no_reg1";
+    const paidRef = await openIntent({
+      intentId: intentPaid,
+      customerId: "cus_AsyncNoReg1",
+      sessionId: "cs_test_AsyncNoReg1",
+    });
+    await db
+      .prepare(
+        "UPDATE paid_signups SET status = 'paid', stripe_subscription_id = 'sub_AsyncNoReg1', paid_at = ?1 WHERE intent_id = ?2",
+      )
+      .bind(NOW, intentPaid)
+      .run();
+    const failOnPaid = await callFetch(
+      await signedWebhook(
+        makeCheckoutWebhook({
+          id: "evt_AsyncFailOnPaid",
+          type: "checkout.session.async_payment_failed",
+          intentId: intentPaid,
+          customer: "cus_AsyncNoReg1",
+          sessionId: "cs_test_AsyncNoReg1",
+          subscription: "sub_AsyncNoReg1",
+          paymentStatus: "unpaid",
+        }),
+      ),
+    );
+    expect(failOnPaid.status).toBe(200);
+    expect((await paidSignupRow(intentPaid))?.status).toBe("paid");
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const u = new URL(String(input));
+      if (
+        (init?.method ?? "GET") === "GET" &&
+        u.pathname === "/v1/subscriptions/sub_AsyncNoReg1"
+      ) {
+        return Response.json(
+          validSubscriptionObj({
+            id: "sub_AsyncNoReg1",
+            customer: "cus_AsyncNoReg1",
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+          }),
+        );
+      }
+      return Response.json({
+        id: u.pathname.endsWith("cus_AsyncNoReg1")
+          ? "cus_AsyncNoReg1"
+          : "sub_AsyncNoReg1",
+      });
+    });
+    expect(
+      await rpc().bindPaidSignupInstall(intentPaid, INSTALL_A, {
+        slug: "acme-studio",
+        ownerSub: "sub_user_001",
+        billingRef: paidRef,
+      }),
+    ).toEqual({ ok: true, tier: "solo", status: "active" });
+    vi.restoreAllMocks();
+
+    const failOnBound = await callFetch(
+      await signedWebhook(
+        makeCheckoutWebhook({
+          id: "evt_AsyncFailOnBound",
+          type: "checkout.session.async_payment_failed",
+          intentId: intentPaid,
+          customer: "cus_AsyncNoReg1",
+          sessionId: "cs_test_AsyncNoReg1",
+          subscription: "sub_AsyncNoReg1",
+          paymentStatus: "unpaid",
+        }),
+      ),
+    );
+    expect(failOnBound.status).toBe(200);
+    expect((await paidSignupRow(intentPaid))?.status).toBe("bound");
+
+    // 3) Direct reconcile=true from payment_pending when Stripe subscription is
+    //    'incomplete_expired' (expanded) or 'canceled' (unexpanded fallback) -> failed (terminal: true)
+    for (const [idx, subStatus, expanded] of [
+      [1, "incomplete_expired", true],
+      [2, "canceled", false],
+    ] as const) {
+      const intentRecFail = `intent_rec_fail_${idx}`;
+      const customerId = `cus_RecFail${idx}`;
+      const sessionId = `cs_test_RecFail${idx}`;
+      const subId = `sub_RecFail${idx}`;
+      await openIntent({ intentId: intentRecFail, customerId, sessionId });
+      await db
+        .prepare(
+          "UPDATE paid_signups SET status = 'payment_pending' WHERE intent_id = ?1",
+        )
+        .bind(intentRecFail)
+        .run();
+
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const u = new URL(String(input));
+        if (u.pathname === `/v1/checkout/sessions/${sessionId}`) {
+          return Response.json({
+            id: sessionId,
+            status: "complete",
+            payment_status: "unpaid",
+            customer: customerId,
+            subscription: expanded
+              ? { id: subId, customer: customerId, status: subStatus }
+              : subId,
+            metadata: { kind: "paid_signup", intent_id: intentRecFail },
+          });
+        }
+        if (u.pathname === `/v1/subscriptions/${subId}`) {
+          return Response.json({
+            id: subId,
+            customer: customerId,
+            status: subStatus,
+          });
+        }
+        return new Response("unexpected", { status: 500 });
+      });
+
+      expect(
+        await rpc().getPaidSignupStatus(intentRecFail, { reconcile: true }),
+        `${subStatus}:expanded=${expanded}`,
+      ).toMatchObject({
+        ok: true,
+        status: "failed",
+        terminal: true,
+      });
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("Finding 2d: genuine checkout.session.expired webhook and reconcile seeing expired both report expired (terminal: true)", async () => {
+    const intentWh = "intent_exp_term_wh";
+    await openIntent({
+      intentId: intentWh,
+      customerId: "cus_ExpTermWh1",
+      sessionId: "cs_test_ExpTermWh1",
+    });
+    const whRes = await callFetch(
+      await signedWebhook(
+        makeCheckoutWebhook({
+          id: "evt_ExpTermWh1",
+          type: "checkout.session.expired",
+          intentId: intentWh,
+          customer: "cus_ExpTermWh1",
+          sessionId: "cs_test_ExpTermWh1",
+          subscription: null,
+          paymentStatus: "unpaid",
+          sessionStatus: "expired",
+        }),
+      ),
+    );
+    expect(whRes.status).toBe(200);
+    expect(await rpc().getPaidSignupStatus(intentWh)).toMatchObject({
+      ok: true,
+      status: "expired",
+      terminal: true,
+    });
+
+    const intentRec = "intent_exp_term_rec";
+    await openIntent({
+      intentId: intentRec,
+      customerId: "cus_ExpTermRec1",
+      sessionId: "cs_test_ExpTermRec1",
+    });
+    await db
+      .prepare(
+        "UPDATE paid_signups SET status = 'payment_pending' WHERE intent_id = ?1",
+      )
+      .bind(intentRec)
+      .run();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({
+        id: "cs_test_ExpTermRec1",
+        status: "expired",
+        payment_status: "unpaid",
+        customer: "cus_ExpTermRec1",
+      }),
+    );
+    expect(
+      await rpc().getPaidSignupStatus(intentRec, { reconcile: true }),
+    ).toMatchObject({
+      ok: true,
+      status: "expired",
+      terminal: true,
+    });
   });
 });

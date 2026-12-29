@@ -131,6 +131,7 @@ import {
   type CreatePaidSignupCheckoutError,
   type CreatePaidSignupCheckoutInput,
   type CreatePaidSignupCheckoutResult,
+  isTerminalPaidSignupStatus,
   maybeHandlePaidSignupWebhook,
   operatorBindPaidSignupInstall,
   operatorCreatePaidSignupCheckout,
@@ -152,6 +153,7 @@ export type {
   PaidSignupStatusResult,
   PaidSignupTier,
 };
+export { isTerminalPaidSignupStatus };
 
 /** Dashboard page Checkout and the portal return to. */
 const PLAN_PATH = "/settings/plan";

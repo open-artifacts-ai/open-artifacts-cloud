@@ -52,10 +52,23 @@ export type PaidSignupTier = "solo" | "team";
 export type PaidSignupStatus =
   | "pending_checkout"
   | "checkout_open"
+  | "payment_pending"
   | "paid"
   | "bound"
   | "expired"
-  | "cancelled";
+  | "cancelled"
+  | "failed";
+
+/**
+ * Returns `true` ONLY for terminal non-paid statuses (`'expired'`,
+ * `'cancelled'`, `'failed'`). Non-terminal states (`'pending_checkout'`,
+ * `'checkout_open'`, `'payment_pending'`, `'paid'`, `'bound'`) return `false`
+ * so callers can positively distinguish terminal failure/expiry from
+ * unresolved payment before releasing a linked slug hold.
+ */
+export function isTerminalPaidSignupStatus(status: PaidSignupStatus): boolean {
+  return status === "expired" || status === "cancelled" || status === "failed";
+}
 
 export interface CreatePaidSignupCheckoutInput {
   intentId: string;
@@ -86,6 +99,7 @@ export type PaidSignupStatusResult =
   | {
       ok: true;
       status: PaidSignupStatus;
+      terminal: boolean;
       tier: PaidSignupTier;
       interval: BillingInterval;
       seatCount: number;
@@ -382,11 +396,15 @@ export function verifyPaidSignupSubscription(
   if (sub.status === "canceled") return { ok: false, reason: "canceled" };
   if (sub.status !== "active") return { ok: false, reason: "status_inactive" };
 
-  if (sub.trial_end !== null && sub.trial_end !== undefined)
+  if (!Object.hasOwn(sub, "trial_end") || sub.trial_end !== null)
     return { ok: false, reason: "has_trial" };
 
   const items =
-    isObj(sub.items) && Array.isArray(sub.items.data) ? sub.items.data : null;
+    isObj(sub.items) &&
+    sub.items.has_more === false &&
+    Array.isArray(sub.items.data)
+      ? sub.items.data
+      : null;
   if (items?.length !== 1) return { ok: false, reason: "bad_items" };
 
   const item = isObj(items[0]) ? items[0] : null;
@@ -406,12 +424,11 @@ export function verifyPaidSignupSubscription(
     return { ok: false, reason: "quantity_mismatch" };
 
   const recurring = isObj(price.recurring) ? price.recurring : null;
-  if (!recurring) return { ok: false, reason: "interval_mismatch" };
-  const intervalCount =
-    recurring.interval_count === undefined || recurring.interval_count === null
-      ? 1
-      : recurring.interval_count;
-  if (recurring.interval !== row.billing_interval || intervalCount !== 1)
+  if (
+    !recurring ||
+    recurring.interval !== row.billing_interval ||
+    recurring.interval_count !== 1
+  )
     return { ok: false, reason: "interval_mismatch" };
 
   if (
@@ -485,11 +502,17 @@ const SET_CHECKOUT_OPEN_SQL =
 const MARK_PENDING_EXPIRED_SQL =
   "UPDATE paid_signups SET stripe_checkout_session_id = coalesce(?1, stripe_checkout_session_id), checkout_url = coalesce(?2, checkout_url), status = 'expired', updated_at = ?3 WHERE intent_id = ?4 AND status = 'pending_checkout'";
 
+const MARK_PAYMENT_PENDING_SQL =
+  "UPDATE paid_signups SET status = 'payment_pending', updated_at = ?1 WHERE intent_id = ?2 AND status IN ('pending_checkout', 'checkout_open') AND stripe_customer_id = ?3 AND stripe_checkout_session_id = ?4";
+
 const MARK_PAID_SQL =
-  "UPDATE paid_signups SET status = 'paid', stripe_subscription_id = ?1, card_fingerprint_hash = coalesce(?2, card_fingerprint_hash), price_id = ?3, unit_amount_cents = ?4, currency = ?5, current_period_end = ?6, paid_at = coalesce(paid_at, ?7), updated_at = ?8 WHERE intent_id = ?9 AND status = 'checkout_open' AND stripe_customer_id = ?10 AND stripe_checkout_session_id = ?11";
+  "UPDATE paid_signups SET status = 'paid', stripe_subscription_id = ?1, card_fingerprint_hash = coalesce(?2, card_fingerprint_hash), price_id = ?3, unit_amount_cents = ?4, currency = ?5, current_period_end = ?6, paid_at = coalesce(paid_at, ?7), updated_at = ?8 WHERE intent_id = ?9 AND status IN ('checkout_open', 'payment_pending') AND stripe_customer_id = ?10 AND stripe_checkout_session_id = ?11";
 
 const MARK_EXPIRED_SQL =
-  "UPDATE paid_signups SET status = 'expired', updated_at = ?1 WHERE intent_id = ?2 AND status = 'checkout_open' AND stripe_customer_id = ?3 AND stripe_checkout_session_id = ?4";
+  "UPDATE paid_signups SET status = 'expired', updated_at = ?1 WHERE intent_id = ?2 AND status IN ('checkout_open', 'payment_pending') AND stripe_customer_id = ?3 AND stripe_checkout_session_id = ?4";
+
+const MARK_FAILED_SQL =
+  "UPDATE paid_signups SET status = 'failed', updated_at = ?1 WHERE intent_id = ?2 AND status IN ('checkout_open', 'payment_pending') AND stripe_customer_id = ?3 AND stripe_checkout_session_id = ?4";
 
 const MARK_EXPIRED_BY_INTENT_SQL =
   "UPDATE paid_signups SET status = 'expired', updated_at = ?1 WHERE intent_id = ?2 AND status = 'checkout_open'";
@@ -547,6 +570,59 @@ const matchesRequest = (
   row.billing_interval === interval &&
   row.seat_count === seatCount;
 
+async function isUnpaidCheckoutFailed(
+  env: PaidSignupEnv,
+  customerId: string,
+  session: Record<string, unknown>,
+): Promise<boolean> {
+  const rawSub = session.subscription;
+  if (isObj(rawSub)) {
+    const subCustomer = idString(rawSub.customer, CUSTOMER_ID);
+    if (subCustomer !== null && subCustomer !== customerId) return false;
+    if (rawSub.status === "canceled" || rawSub.status === "incomplete_expired")
+      return true;
+  } else if (typeof rawSub === "string" && SUB_ID.test(rawSub)) {
+    const got = await retrieveSubscription(
+      { subscriptionId: rawSub },
+      stripeConfig(env),
+    );
+    const subCustomer = got.subscription
+      ? idString(got.subscription.customer, CUSTOMER_ID)
+      : null;
+    if (subCustomer !== null && subCustomer !== customerId) return false;
+    if (got.status === "canceled" || got.status === "incomplete_expired")
+      return true;
+  }
+  const rawPi = session.payment_intent;
+  if (isObj(rawPi) && rawPi.status === "canceled") return true;
+  return false;
+}
+
+async function recordUnpaidCompletedCheckout(
+  env: PaidSignupEnv,
+  intentId: string,
+  customerId: string,
+  sessionId: string,
+  session: Record<string, unknown>,
+  now: number,
+): Promise<"failed" | "payment_pending" | "mismatch"> {
+  const gotSessionId = idString(session.id, CHECKOUT_SESSION_ID);
+  const gotCustomerId = idString(session.customer, CUSTOMER_ID);
+  if (gotSessionId !== sessionId || gotCustomerId !== customerId)
+    return "mismatch";
+  const failed = await isUnpaidCheckoutFailed(env, customerId, session);
+  if (failed) {
+    await env.BILLING_DB.prepare(MARK_FAILED_SQL)
+      .bind(now, intentId, customerId, sessionId)
+      .run();
+    return "failed";
+  }
+  await env.BILLING_DB.prepare(MARK_PAYMENT_PENDING_SQL)
+    .bind(now, intentId, customerId, sessionId)
+    .run();
+  return "payment_pending";
+}
+
 async function handleOpenCheckoutReplay(
   env: PaidSignupEnv,
   row: PaidSignupRow,
@@ -554,6 +630,7 @@ async function handleOpenCheckoutReplay(
 ): Promise<CreatePaidSignupCheckoutResult> {
   if (
     !row.stripe_checkout_session_id ||
+    !row.stripe_customer_id ||
     !row.checkout_url ||
     !CHECKOUT_URL.test(row.checkout_url)
   ) {
@@ -561,7 +638,10 @@ async function handleOpenCheckoutReplay(
   }
   const now = Date.now();
   const got = await retrieveCheckoutSession(
-    { sessionId: row.stripe_checkout_session_id },
+    {
+      sessionId: row.stripe_checkout_session_id,
+      expand: ["subscription"],
+    },
     cfg,
   );
   if (got.status === "open") {
@@ -601,7 +681,21 @@ async function handleOpenCheckoutReplay(
       };
     }
     if (got.session.payment_status === "unpaid") {
-      return { ok: false, error: "payment_pending" };
+      const unpaidState = await recordUnpaidCompletedCheckout(
+        env,
+        row.intent_id,
+        row.stripe_customer_id,
+        row.stripe_checkout_session_id,
+        got.session,
+        now,
+      );
+      return {
+        ok: false,
+        error:
+          unpaidState === "payment_pending"
+            ? "payment_pending"
+            : "invalid_state",
+      };
     }
   }
   return { ok: false, error: "invalid_state" };
@@ -672,7 +766,21 @@ async function tryRecoverPendingSession(
       };
     }
     if (found.payment_status === "unpaid") {
-      return { ok: false, error: "payment_pending" };
+      const unpaidState = await recordUnpaidCompletedCheckout(
+        env,
+        row.intent_id,
+        customerId,
+        foundId,
+        found,
+        now,
+      );
+      return {
+        ok: false,
+        error:
+          unpaidState === "payment_pending"
+            ? "payment_pending"
+            : "invalid_state",
+      };
     }
   }
   return { ok: false, error: "invalid_state" };
@@ -785,10 +893,13 @@ export async function operatorCreatePaidSignupCheckout(
     )
       return { ok: false, error: "conflict" };
 
-    // 4. Refuse terminal / settled statuses cleanly.
+    // 4. Refuse terminal / settled / pending-payment statuses cleanly.
+    if (row.status === "payment_pending")
+      return { ok: false, error: "payment_pending" };
     if (
       row.status === "cancelled" ||
       row.status === "expired" ||
+      row.status === "failed" ||
       row.status === "paid" ||
       row.status === "bound"
     )
@@ -822,6 +933,8 @@ export async function operatorCreatePaidSignupCheckout(
         row = refreshed;
         if (row.status === "checkout_open")
           return await handleOpenCheckoutReplay(env, row, cfg);
+        if (row.status === "payment_pending")
+          return { ok: false, error: "payment_pending" };
         if (row.status !== "pending_checkout")
           return { ok: false, error: "invalid_state" };
         customerId = row.stripe_customer_id ?? customer.id;
@@ -913,6 +1026,8 @@ export async function operatorCreatePaidSignupCheckout(
           expiresAt: winner.expires_at,
         };
       }
+      if (winner?.status === "payment_pending")
+        return { ok: false, error: "payment_pending" };
       if (winner?.status === "paid" || winner?.status === "bound")
         return { ok: false, error: "already_paid" };
       if (winner?.status === "expired") return { ok: false, error: "expired" };
@@ -934,6 +1049,7 @@ export async function operatorCreatePaidSignupCheckout(
 
 export type RecordPaidSignupOutcome =
   | "paid"
+  | "payment_pending"
   | "already_bound"
   | "already_settled"
   | "not_found"
@@ -945,9 +1061,10 @@ export type RecordPaidSignupOutcome =
 /**
  * Shared completion handler for both Stripe webhooks (`checkout.session.completed` /
  * `async_payment_succeeded`) and direct checkout reconciliation
- * (`getPaidSignupStatus({ reconcile: true })`). Fetches the live Stripe
- * Subscription and verifies every field strictly against the ordered row
- * before transitioning `'checkout_open'` -> `'paid'`.
+ * (`getPaidSignupStatus({ reconcile: true })`). Transitions unpaid completed
+ * checkouts to `'payment_pending'`, and fetches + strictly verifies the live
+ * Stripe Subscription against the ordered row before transitioning
+ * `'checkout_open' | 'payment_pending'` -> `'paid'`.
  */
 export async function recordPaidSignupCompleted(
   env: PaidSignupEnv,
@@ -981,7 +1098,22 @@ export async function recordPaidSignupCompleted(
     return "mismatch";
 
   if (row.status === "bound") return "already_bound";
-  if (row.status !== "checkout_open") return "already_settled";
+  if (row.status !== "checkout_open" && row.status !== "payment_pending")
+    return "already_settled";
+  if (session.payment_status === "unpaid") {
+    if (session.status === undefined || session.status === "complete") {
+      await env.BILLING_DB.prepare(MARK_PAYMENT_PENDING_SQL)
+        .bind(
+          now,
+          intentId,
+          row.stripe_customer_id,
+          row.stripe_checkout_session_id,
+        )
+        .run();
+      return "payment_pending";
+    }
+    return "unpaid";
+  }
   if (session.payment_status !== "paid") return "unpaid";
 
   const subId = idString(session.subscription, SUB_ID);
@@ -1029,6 +1161,7 @@ export async function recordPaidSignupCompleted(
 const statusView = (row: PaidSignupRow): PaidSignupStatusResult => ({
   ok: true,
   status: row.status,
+  terminal: isTerminalPaidSignupStatus(row.status),
   tier: row.tier,
   interval: row.billing_interval,
   seatCount: row.seat_count,
@@ -1039,9 +1172,11 @@ const statusView = (row: PaidSignupRow): PaidSignupStatusResult => ({
 
 /**
  * Reads a paid signup intent's status without ever exposing raw Stripe IDs.
- * When `opts.reconcile === true` and status is `'checkout_open'`, retrieves
- * the Checkout Session and live Subscription directly from Stripe so webhook
- * lag never blocks return while enforcing strict subscription verification.
+ * When `opts.reconcile === true` and status is `'checkout_open'` or
+ * `'payment_pending'`, retrieves the Checkout Session (expanding
+ * `subscription`) and live Subscription directly from Stripe so webhook lag
+ * never blocks return while distinguishing pending async payment, terminal
+ * failure/expiry, and strictly verified paid subscriptions.
  */
 export async function operatorGetPaidSignupStatus(
   env: PaidSignupEnv,
@@ -1059,22 +1194,31 @@ export async function operatorGetPaidSignupStatus(
     if (!row) return { ok: false, error: "not_found" };
 
     if (
-      row.status === "checkout_open" &&
+      (row.status === "checkout_open" || row.status === "payment_pending") &&
       row.stripe_checkout_session_id &&
       row.stripe_customer_id &&
       reconcile
     ) {
       const got = await retrieveCheckoutSession(
-        { sessionId: row.stripe_checkout_session_id },
+        {
+          sessionId: row.stripe_checkout_session_id,
+          expand: ["subscription"],
+        },
         stripeConfig(env),
       );
-      if (
-        got.status === "complete" &&
-        got.session &&
-        got.session.payment_status === "paid" &&
-        got.session.subscription
-      ) {
-        await recordPaidSignupCompleted(env, got.session, now, now);
+      if (got.status === "complete" && got.session) {
+        if (got.session.payment_status === "paid" && got.session.subscription) {
+          await recordPaidSignupCompleted(env, got.session, now, now);
+        } else if (got.session.payment_status === "unpaid") {
+          await recordUnpaidCompletedCheckout(
+            env,
+            intentId,
+            row.stripe_customer_id,
+            row.stripe_checkout_session_id,
+            got.session,
+            now,
+          );
+        }
       } else if (got.status === "expired") {
         await env.BILLING_DB.prepare(MARK_EXPIRED_SQL)
           .bind(
@@ -1321,9 +1465,9 @@ async function readBoundedText(
 /**
  * Intercepts verified Stripe webhooks for `metadata.kind === "paid_signup"`
  * (`checkout.session.completed`, `checkout.session.async_payment_succeeded`,
- * and `checkout.session.expired`). Returns `null` for all non-paid-signup
- * events, invalid signatures, or already-bound paid signups so normal
- * `handleStripeWebhook` runs untouched.
+ * `checkout.session.async_payment_failed`, and `checkout.session.expired`).
+ * Returns `null` for all non-paid-signup events, invalid signatures, or
+ * already-bound paid signups so normal `handleStripeWebhook` runs untouched.
  */
 export async function maybeHandlePaidSignupWebhook(
   req: Request,
@@ -1350,8 +1494,10 @@ export async function maybeHandlePaidSignupWebhook(
   const isCompleted =
     ev.type === "checkout.session.completed" ||
     ev.type === "checkout.session.async_payment_succeeded";
+  const isAsyncPaymentFailed =
+    ev.type === "checkout.session.async_payment_failed";
   const isExpired = ev.type === "checkout.session.expired";
-  if (!isCompleted && !isExpired) return null;
+  if (!isCompleted && !isAsyncPaymentFailed && !isExpired) return null;
 
   const meta = isObj(ev.object.metadata) ? ev.object.metadata : null;
   if (meta?.kind !== "paid_signup") return null;
@@ -1368,6 +1514,34 @@ export async function maybeHandlePaidSignupWebhook(
     PAID_SIGNUP_INTENT_ID.test(meta.intent_id)
       ? meta.intent_id
       : null;
+
+  if (isAsyncPaymentFailed) {
+    await req.body?.cancel();
+    try {
+      const sessionId = idString(ev.object.id, CHECKOUT_SESSION_ID);
+      const customerId = idString(ev.object.customer, CUSTOMER_ID);
+      if (intentId && sessionId && customerId) {
+        await env.BILLING_DB.batch([
+          env.BILLING_DB.prepare(INSERT_STRIPE_EVENT_SQL).bind(ev.id, now),
+          env.BILLING_DB.prepare(MARK_FAILED_SQL).bind(
+            now,
+            intentId,
+            customerId,
+            sessionId,
+          ),
+        ]);
+        console.log("billing paid_signup webhook_async_payment_failed");
+      } else {
+        await env.BILLING_DB.prepare(INSERT_STRIPE_EVENT_SQL)
+          .bind(ev.id, now)
+          .run();
+      }
+      return Response.json({ received: true });
+    } catch {
+      console.error("billing paid_signup webhook_db_error");
+      return Response.json({ error: "unavailable" }, { status: 503 });
+    }
+  }
 
   if (isExpired) {
     await req.body?.cancel();

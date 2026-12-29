@@ -423,6 +423,8 @@ describe("bundle", () => {
     expect(sql).toContain("stripe_checkout_session_id TEXT UNIQUE,");
     expect(sql).toContain("checkout_url TEXT,");
     expect(sql).toContain("'pending_checkout'");
+    expect(sql).toContain("'payment_pending'");
+    expect(sql).toContain("'failed'");
     expect(sql).toContain(
       "CREATE INDEX idx_paid_signups_status ON paid_signups(status, updated_at);",
     );
