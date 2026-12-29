@@ -6,12 +6,26 @@ export interface TenantConfig {
   vars: Record<string, string>;
 }
 
+export const WORKSPACE_MODE_HEADER = "x-oa-workspace-mode";
+
+export type WorkspaceUnavailableMode = "paused" | "closed";
+
+export class WorkspaceUnavailableError extends Error {
+  readonly mode: WorkspaceUnavailableMode;
+  constructor(mode: WorkspaceUnavailableMode) {
+    super("Workspace unavailable");
+    this.name = "WorkspaceUnavailableError";
+    this.mode = mode;
+  }
+}
+
 export interface TenantLookup {
   fetch(
     url: string,
     init: { redirect: "manual" },
   ): Promise<{
     ok: boolean;
+    headers?: Pick<Headers, "get">;
     json(): Promise<unknown>;
   }>;
 }
@@ -59,7 +73,12 @@ export async function lookupTenant(
   const r = await service.fetch(`https://config.internal/workspaces/${id}`, {
     redirect: "manual",
   });
-  if (!r.ok) throw new Error("Workspace unavailable");
+  if (!r.ok) {
+    const mode = r.headers?.get(WORKSPACE_MODE_HEADER);
+    if (mode === "paused" || mode === "closed")
+      throw new WorkspaceUnavailableError(mode);
+    throw new Error("Workspace unavailable");
+  }
   return configOf(await r.json(), id);
 }
 

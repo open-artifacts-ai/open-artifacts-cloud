@@ -12,6 +12,7 @@ import {
   BACKFILL_BYOK_KEY_ACTION,
   CUSTOM_DOMAIN_ACTION,
   HOSTED_BACKFILL_ACTOR_KEY,
+  WORKSPACE_MODE_HEADER,
 } from "@oa/provision/shared";
 import { describe, expect, it, vi } from "vitest";
 import { nodeD1 } from "../../../../packages/provision/test/d1-node.js";
@@ -1163,7 +1164,7 @@ describe("shared installs", () => {
   });
 
   it("backfill_byok_key leaves paused workspaces paused with zero HOSTS or registry writes", async () => {
-    const { w, env, active, config, control, manage } = await setup();
+    const { w, env, active, control, manage } = await setup();
     const { seal } = await import("../../src/tenant-config.js");
 
     const id = await active("shared-paused-backfill");
@@ -1494,7 +1495,9 @@ it("isolates overlapping fixture attempts and refuses stale leases on warm confi
   w.db
     .prepare("UPDATE staging_fixtures SET expires_at=1 WHERE install_id=?")
     .run(b);
-  expect((await edge.fetch(request(b))).status).toBe(404);
+  const expiredRes = await edge.fetch(request(b));
+  expect(expiredRes.status).toBe(404);
+  expect(expiredRes.headers.get(WORKSPACE_MODE_HEADER)).toBeNull();
   expect((await edge.fetch(request(ordinary))).status).toBe(200);
 });
 
@@ -5234,5 +5237,90 @@ describe("shared custom subdomains (cloud #1090)", () => {
     expect(
       w.get("SELECT * FROM custom_domain_claims WHERE install_id=?", idC),
     ).toBeUndefined();
+  });
+});
+
+describe("TenantConfigService workspace unavailable mode header", () => {
+  it("emits x-oa-workspace-mode only on serve 404s for paused or closed shared workspaces", async () => {
+    const { w, active, edge, wake, request, manage } = await setup();
+    const id = await active("mode-hdr");
+
+    // 1. Paused shared workspace: serve -> 404 + paused, wake -> 200 (no mode header).
+    await manage(id, "suspend", { reason: "test-pause" });
+    const pausedServe = await edge.fetch(request(id));
+    expect(pausedServe.status).toBe(404);
+    expect(pausedServe.headers.get("cache-control")).toBe("private, no-store");
+    expect(pausedServe.headers.get(WORKSPACE_MODE_HEADER)).toBe("paused");
+    expect(await pausedServe.text()).toBe("");
+    const pausedWake = await wake.fetch(request(id));
+    expect(pausedWake.status).toBe(200);
+    expect(pausedWake.headers.get(WORKSPACE_MODE_HEADER)).toBeNull();
+
+    // 2. Both deleted_at and suspended_at set -> closed takes precedence over paused.
+    w.db
+      .prepare(
+        "UPDATE install_lifecycle SET deleted_at=?, purge_at=? WHERE install_id=?",
+      )
+      .run(w.clock.t, w.clock.t + 86_400_000, id);
+    const bothServe = await edge.fetch(request(id));
+    expect(bothServe.status).toBe(404);
+    expect(bothServe.headers.get(WORKSPACE_MODE_HEADER)).toBe("closed");
+    expect(await bothServe.text()).toBe("");
+
+    // Reset deleted_at and resume so we can test normal delete -> closed.
+    w.db
+      .prepare(
+        "UPDATE install_lifecycle SET deleted_at=NULL, purge_at=NULL WHERE install_id=?",
+      )
+      .run(id);
+    await manage(id, "resume");
+    await manage(id, "delete", { reason: "test-delete" });
+    const closedServe = await edge.fetch(request(id));
+    expect(closedServe.status).toBe(404);
+    expect(closedServe.headers.get(WORKSPACE_MODE_HEADER)).toBe("closed");
+    expect(await closedServe.text()).toBe("");
+    const closedWake = await wake.fetch(request(id));
+    expect(closedWake.status).toBe(200);
+    expect(closedWake.headers.get(WORKSPACE_MODE_HEADER)).toBeNull();
+
+    // 3. Plain 404 with NO mode header for missing, deleted, dedicated, settings mismatch, and wake 404.
+    const missingId = "imissing1234";
+    for (const r of [
+      await edge.fetch(request(missingId)),
+      await wake.fetch(request(missingId)),
+    ]) {
+      expect(r.status).toBe(404);
+      expect(r.headers.get(WORKSPACE_MODE_HEADER)).toBeNull();
+    }
+
+    // state = 'deleted' -> plain 404, no header.
+    await manage(id, "restore");
+    w.db.prepare("UPDATE installs SET state='deleted' WHERE id=?").run(id);
+    const deletedRow = await edge.fetch(request(id));
+    expect(deletedRow.status).toBe(404);
+    expect(deletedRow.headers.get(WORKSPACE_MODE_HEADER)).toBeNull();
+
+    // dedicated topology -> plain 404, no header.
+    const dedId = await active("mode-ded");
+    w.db
+      .prepare("UPDATE installs SET topology='dedicated' WHERE id=?")
+      .run(dedId);
+    w.db
+      .prepare(
+        "UPDATE install_lifecycle SET serving_mode='paused', suspended_at=? WHERE install_id=?",
+      )
+      .run(w.clock.t, dedId);
+    const dedServe = await edge.fetch(request(dedId));
+    expect(dedServe.status).toBe(404);
+    expect(dedServe.headers.get(WORKSPACE_MODE_HEADER)).toBeNull();
+
+    // settings mismatch on an active serving shared workspace -> plain 404, no header.
+    const driftId = await active("mode-drift");
+    w.db
+      .prepare("UPDATE installs SET vars='{\"drifted\":true}' WHERE id=?")
+      .run(driftId);
+    const driftServe = await edge.fetch(request(driftId));
+    expect(driftServe.status).toBe(404);
+    expect(driftServe.headers.get(WORKSPACE_MODE_HEADER)).toBeNull();
   });
 });

@@ -20,6 +20,7 @@ import {
   checkDedicated,
   type SharedBindings,
   sharedWorker,
+  WorkspaceUnavailableError,
 } from "@oa/provision/shared";
 import {
   LOGIN_ORIGIN,
@@ -236,6 +237,11 @@ export default {
       }).fetch(req);
       return activity(req, res, env, ctx, host, id);
     } catch (e) {
+      if (
+        parsed.topology === "shared" &&
+        e instanceof WorkspaceUnavailableError
+      )
+        return unavailable(req, e.mode);
       // A deleted script, a crashing install or a binding error: a 503, with
       // only the host and a fixed category logged.
       if (parsed.topology === "dedicated")
