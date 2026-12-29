@@ -46,18 +46,20 @@ type Scenario = {
     installId?: string;
   };
   workspaces?: WorkspaceRow[];
-  slugStatus?: (slug: string) => { status: string };
-  checkoutHandler?: (req: CheckoutRequest) => {
-    status: number;
-    body: Record<string, unknown>;
-  };
+  slugStatus?: (slug: string) => { status: string; slug?: string };
+  checkoutHandler?: (
+    req: CheckoutRequest,
+  ) =>
+    | { status: number; body: Record<string, unknown> }
+    | Promise<{ status: number; body: Record<string, unknown> }>;
   checkoutRequests?: CheckoutRequest[];
   paidIntentHandler?: (
     intentId: string,
     callIndex: number,
-  ) => PaidIntentResponse;
+  ) => PaidIntentResponse | Promise<PaidIntentResponse>;
   openBodies?: unknown[];
   holdOpen?: Promise<void>;
+  onLogout?: () => void;
 };
 
 async function mount(page: Page, sc: Scenario): Promise<string[]> {
@@ -160,7 +162,7 @@ async function mount(page: Page, sc: Scenario): Promise<string[]> {
       };
       sc.checkoutRequests?.push(captured);
       if (sc.checkoutHandler) {
-        const res = sc.checkoutHandler(captured);
+        const res = await sc.checkoutHandler(captured);
         return json(res.body, res.status);
       }
       return json(
@@ -177,7 +179,7 @@ async function mount(page: Page, sc: Scenario): Promise<string[]> {
         url.pathname.slice("/api/v1/signup/paid-intent/".length),
       );
       if (sc.paidIntentHandler) {
-        const res = sc.paidIntentHandler(intentId, ++paidIntentCalls);
+        const res = await sc.paidIntentHandler(intentId, ++paidIntentCalls);
         return json(res.body, res.status ?? 200);
       }
       return json({ error: { code: "not_found" } }, 404);
@@ -190,6 +192,10 @@ async function mount(page: Page, sc: Scenario): Promise<string[]> {
         url: "https://acme.open-artifacts.app/",
         silent: true,
       });
+    }
+    if (url.pathname === "/auth/logout" && req.method() === "POST") {
+      sc.onLogout?.();
+      return json({ ok: true });
     }
     return route.abort();
   });
@@ -898,4 +904,569 @@ test("Desktop OAuth launch (#desktop=...) is unaffected when paidMultiWorkspace 
     page.getByRole("button", { name: "Open in Open Artifacts Desktop" }),
   ).toBeVisible();
   expect(violations).toEqual([]);
+});
+
+test.describe("Audit R2 client-state fixes", () => {
+  test("Owner resume on held slug: R18 taken enables exact-order resume, changing order disables submit, and another owner stays disabled", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const checkoutRequests: CheckoutRequest[] = [];
+    const violations = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_held1234567890abcde&cancelled=1",
+      slugStatus: (slug) =>
+        slug === "acme-labs"
+          ? { slug: "acme-labs", status: "taken" }
+          : { slug, status: "ok" },
+      paidIntentHandler: () => ({
+        status: 200,
+        body: {
+          intentId: "pi_held1234567890abcde",
+          status: "checkout_open",
+          slug: "acme-labs",
+          tier: "team",
+          interval: "year",
+          seatCount: 2,
+        },
+      }),
+      checkoutRequests,
+      checkoutHandler: () => ({
+        status: 201,
+        body: {
+          intentId: "pi_held1234567890abcde",
+          checkoutUrl: "https://checkout.stripe.com/c/pay/cs_resumed_owner",
+          expiresAt: Date.now() + 25 * 60_000,
+        },
+      }),
+    });
+
+    const submitBtn = page.getByRole("button", {
+      name: "Continue to checkout",
+    });
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is held for your checkout"),
+    ).toBeVisible();
+    await expect(submitBtn).toBeEnabled();
+    await assertCleanCopyAndLayout(page, 1280);
+
+    // Changing seatCount (2 -> 3) on the held slug breaks exact-match resume -> disabled & taken
+    await page.getByRole("button", { name: "Increase creators" }).click();
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is already taken."),
+    ).toBeVisible();
+    await expect(submitBtn).toBeDisabled();
+
+    // Restoring seatCount (3 -> 2) restores held-for-your-checkout & re-enables submit
+    await page.getByRole("button", { name: "Decrease creators" }).click();
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is held for your checkout"),
+    ).toBeVisible();
+    await expect(submitBtn).toBeEnabled();
+
+    // Changing interval (Yearly -> Monthly) disables submit
+    await page.getByRole("button", { name: "Monthly" }).click();
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is already taken."),
+    ).toBeVisible();
+    await expect(submitBtn).toBeDisabled();
+    await page.getByRole("button", { name: /Yearly/ }).click();
+    await expect(submitBtn).toBeEnabled();
+
+    // Changing tier (Team -> Solo) disables submit
+    await page.getByRole("radio", { name: /Solo/ }).click();
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is already taken."),
+    ).toBeVisible();
+    await expect(submitBtn).toBeDisabled();
+    await page.getByRole("radio", { name: /Team/ }).click();
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is held for your checkout"),
+    ).toBeVisible();
+    await expect(submitBtn).toBeEnabled();
+
+    // Submitting exact held order hits idempotent owner-resume path and redirects
+    await submitBtn.click();
+    await expect(page.locator("#checkout-stub")).toBeVisible();
+    expect(page.url()).toBe(
+      "https://checkout.stripe.com/c/pay/cs_resumed_owner",
+    );
+    expect(checkoutRequests).toHaveLength(1);
+    expect(checkoutRequests[0]?.body).toEqual({
+      slug: "acme-labs",
+      tier: "team",
+      interval: "year",
+      seatCount: 2,
+      turnstile: "tok-paid",
+    });
+    expect(violations).toEqual([]);
+  });
+
+  test("Another owner (no server-verified hold) and cancelled intents do not bypass R18 taken", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    // Part 1: Another owner typing the held slug from a fresh form
+    const violations1 = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      slugStatus: (slug) =>
+        slug === "acme-labs"
+          ? { slug: "acme-labs", status: "taken" }
+          : { slug, status: "ok" },
+    });
+    await page
+      .getByRole("button", { name: "Create another workspace" })
+      .click();
+    await page.getByLabel("Workspace address").fill("acme-labs");
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is already taken."),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Continue to checkout" }),
+    ).toBeDisabled();
+    expect(violations1).toEqual([]);
+
+    // Part 2: Already-cancelled intent does NOT set S.paidResume
+    const violations2 = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_cancelled1234567890&cancelled=1",
+      slugStatus: () => ({ slug: "acme-labs", status: "taken" }),
+      paidIntentHandler: () => ({
+        status: 200,
+        body: {
+          intentId: "pi_cancelled1234567890",
+          status: "cancelled",
+          slug: "acme-labs",
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+        },
+      }),
+    });
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is already taken."),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Continue to checkout" }),
+    ).toBeDisabled();
+    expect(violations2).toEqual([]);
+  });
+
+  test("Unverified 503 on ?paid_intent=...&cancelled=1 shows Checking your checkout, keeps URL, and polls to paid -> ready", async ({
+    page,
+  }) => {
+    await page.clock.install();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const openBodies: unknown[] = [];
+    let releaseOpen!: () => void;
+    const holdOpen = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
+    const violations = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_transient503abcd12&cancelled=1",
+      openBodies,
+      holdOpen,
+      paidIntentHandler: (_id, callIndex) => {
+        if (callIndex === 1) {
+          return {
+            status: 503,
+            body: { error: { code: "unavailable" } },
+          };
+        }
+        if (callIndex === 2) {
+          return {
+            status: 200,
+            body: {
+              intentId: "pi_transient503abcd12",
+              status: "paid",
+              slug: "acme-labs",
+              tier: "solo",
+              interval: "month",
+              seatCount: 1,
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            intentId: "pi_transient503abcd12",
+            status: "ready",
+            slug: "acme-labs",
+            host: "acme-labs.open-artifacts.app",
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+            installId: "i00000000088",
+          },
+        };
+      },
+    });
+
+    await expect(
+      page.getByRole("heading", { name: "Checking your checkout" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText(
+        "We're confirming your checkout status. This will update automatically.",
+      ),
+    ).toBeVisible();
+    const initialBody = await page.locator("body").innerText();
+    expect(initialBody).not.toContain("Checkout was cancelled");
+    expect(initialBody).not.toContain("isn't charged");
+    expect(new URL(page.url()).searchParams.get("paid_intent")).toBe(
+      "pi_transient503abcd12",
+    );
+    await assertCleanCopyAndLayout(page, 1280);
+
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: "Setting up acme-labs" }),
+    ).toBeVisible();
+
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
+    ).toBeVisible();
+    await expect.poll(() => openBodies.length).toBe(1);
+    expect(openBodies[0]).toEqual({ installId: "i00000000088" });
+    expect(new URL(page.url()).search).toBe("");
+    releaseOpen();
+    expect(violations).toEqual([]);
+  });
+
+  test("503 on ?paid_intent=...&cancelled=1 that later confirms checkout_open prefills paid-create with owner-resume hold", async ({
+    page,
+  }) => {
+    await page.clock.install();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const violations = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_retry_cancel123456&cancelled=1",
+      slugStatus: () => ({ slug: "acme-labs", status: "taken" }),
+      paidIntentHandler: (_id, callIndex) =>
+        callIndex === 1
+          ? { status: 503, body: { error: { code: "unavailable" } } }
+          : {
+              status: 200,
+              body: {
+                intentId: "pi_retry_cancel123456",
+                status: "checkout_open",
+                slug: "acme-labs",
+                tier: "team",
+                interval: "year",
+                seatCount: 2,
+              },
+            },
+    });
+
+    await expect(
+      page.getByRole("heading", { name: "Checking your checkout" }),
+    ).toBeVisible();
+    await page.clock.runFor(5000);
+    await expect(
+      page.getByRole("heading", { name: "Create a new workspace" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText(
+        "Checkout was cancelled. Your address isn't charged; pick a plan to try again.",
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByText("acme-labs.open-artifacts.app is held for your checkout"),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Continue to checkout" }),
+    ).toBeEnabled();
+    expect(new URL(page.url()).search).toBe("");
+    expect(violations).toEqual([]);
+  });
+
+  test("404 on ?paid_intent=...&cancelled=1 shows neutral not-found error and never claims cancellation", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const violations = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_missing404abcdef1&cancelled=1",
+      paidIntentHandler: () => ({
+        status: 404,
+        body: { error: { code: "not_found" } },
+      }),
+    });
+
+    await expect(
+      page.getByText(
+        "We couldn't find that checkout. Return to your workspaces or start a new checkout.",
+      ),
+    ).toBeVisible();
+    const bodyText = await page.locator("body").innerText();
+    expect(bodyText).not.toContain("Checkout was cancelled");
+    expect(bodyText).not.toContain("isn't charged");
+    expect(new URL(page.url()).search).toBe("");
+    await expect(
+      page.getByRole("button", { name: "Back to workspaces" }),
+    ).toBeVisible();
+    await assertCleanCopyAndLayout(page, 1280);
+    expect(violations).toEqual([]);
+  });
+
+  test("Server status always overrides &cancelled=1 for payment_pending and ready", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    // Case 1: payment_pending with &cancelled=1
+    const violations1 = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_pending1234567890&cancelled=1",
+      paidIntentHandler: () => ({
+        status: 200,
+        body: {
+          intentId: "pi_pending1234567890",
+          status: "payment_pending",
+          slug: "acme-labs",
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+        },
+      }),
+    });
+    await expect(
+      page.getByRole("heading", { name: "Confirming your payment" }),
+    ).toBeVisible();
+    const pendingBody = await page.locator("body").innerText();
+    expect(pendingBody).not.toContain("Checkout was cancelled");
+    expect(pendingBody).not.toContain("isn't charged");
+    expect(violations1).toEqual([]);
+
+    // Case 2: ready with &cancelled=1 opens workspace directly
+    const openBodies: unknown[] = [];
+    let releaseOpen!: () => void;
+    const holdOpen = new Promise<void>((r) => {
+      releaseOpen = r;
+    });
+    const violations2 = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      urlQuery: "paid_intent=pi_ready123456789012&cancelled=1",
+      openBodies,
+      holdOpen,
+      paidIntentHandler: () => ({
+        status: 200,
+        body: {
+          intentId: "pi_ready123456789012",
+          status: "ready",
+          slug: "acme-labs",
+          host: "acme-labs.open-artifacts.app",
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+          installId: "i00000000055",
+        },
+      }),
+    });
+    await expect(
+      page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
+    ).toBeVisible();
+    await expect.poll(() => openBodies.length).toBe(1);
+    expect(openBodies[0]).toEqual({ installId: "i00000000055" });
+    releaseOpen();
+    expect(violations2).toEqual([]);
+  });
+
+  test("In-flight POST /paid-checkout locks all order-edit controls and Back to workspaces discards stale 201 redirect", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    let notifySent!: () => void;
+    const requestSent = new Promise<void>((r) => {
+      notifySent = r;
+    });
+    let resolveCheckout!: (res: {
+      status: number;
+      body: Record<string, unknown>;
+    }) => void;
+    const deferredCheckout = new Promise<{
+      status: number;
+      body: Record<string, unknown>;
+    }>((r) => {
+      resolveCheckout = r;
+    });
+
+    const violations = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      checkoutHandler: () => {
+        notifySent();
+        return deferredCheckout;
+      },
+    });
+
+    await page
+      .getByRole("button", { name: "Create another workspace" })
+      .click();
+    // Select Team so Creators stepper controls are also visible and verified disabled
+    await page.getByRole("radio", { name: /Team/ }).click();
+    await page.getByRole("button", { name: "Increase creators" }).click();
+    await page.getByLabel("Workspace address").fill("acme-lock");
+    await expect(
+      page.getByText("acme-lock.open-artifacts.app is available"),
+    ).toBeVisible();
+
+    const respPromise = page.waitForResponse((r) =>
+      r.url().includes("/api/v1/signup/paid-checkout"),
+    );
+    await page.getByRole("button", { name: "Continue to checkout" }).click();
+    await requestSent;
+
+    // ALL order-edit controls must be disabled while submitting
+    await expect(page.getByLabel("Workspace address")).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Monthly" })).toBeDisabled();
+    await expect(page.getByRole("button", { name: /Yearly/ })).toBeDisabled();
+    await expect(page.getByRole("radio", { name: /Solo/ })).toBeDisabled();
+    await expect(page.getByRole("radio", { name: /Team/ })).toBeDisabled();
+    await expect(
+      page.getByRole("button", { name: "Decrease creators" }),
+    ).toBeDisabled();
+    await expect(
+      page.getByRole("button", { name: "Increase creators" }),
+    ).toBeDisabled();
+    await expect(
+      page.getByRole("button", { name: "Opening checkout..." }),
+    ).toBeDisabled();
+
+    // Navigation escape hatches stay enabled
+    const backBtn = page.getByRole("button", { name: "Back to workspaces" });
+    await expect(backBtn).toBeEnabled();
+    await expect(page.locator(".pmw-signout")).toBeEnabled();
+
+    await backBtn.click();
+    await expect(
+      page.getByRole("heading", { name: "Welcome back" }),
+    ).toBeVisible();
+
+    // Resolve the stale 201 after navigating away: MUST NOT redirect
+    resolveCheckout({
+      status: 201,
+      body: {
+        intentId: "pi_stale_back1234567890",
+        checkoutUrl: "https://checkout.stripe.com/c/pay/cs_stale_back",
+        expiresAt: Date.now() + 30 * 60_000,
+      },
+    });
+    await respPromise;
+    await page.evaluate(
+      () => new Promise<void>((r) => queueMicrotask(() => queueMicrotask(r))),
+    );
+
+    expect(page.url()).toBe(`${ORIGIN}/`);
+    await expect(
+      page.getByRole("heading", { name: "Welcome back" }),
+    ).toBeVisible();
+    await expect(page.locator("#checkout-stub")).toHaveCount(0);
+    expect(violations).toEqual([]);
+  });
+
+  test("Sign out while POST /paid-checkout is in flight discards stale 201 redirect", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    let notifySent!: () => void;
+    const requestSent = new Promise<void>((r) => {
+      notifySent = r;
+    });
+    let resolveCheckout!: (res: {
+      status: number;
+      body: Record<string, unknown>;
+    }) => void;
+    const deferredCheckout = new Promise<{
+      status: number;
+      body: Record<string, unknown>;
+    }>((r) => {
+      resolveCheckout = r;
+    });
+    let loggedOut = false;
+
+    const violations = await mount(page, {
+      paidMultiWorkspace: true,
+      workspaceChooser: true,
+      trialEligible: false,
+      workspaces: ONE_WORKSPACE,
+      onLogout: () => {
+        loggedOut = true;
+      },
+      checkoutHandler: () => {
+        notifySent();
+        return deferredCheckout;
+      },
+    });
+
+    await page
+      .getByRole("button", { name: "Create another workspace" })
+      .click();
+    await page.getByLabel("Workspace address").fill("acme-signout");
+    await expect(
+      page.getByText("acme-signout.open-artifacts.app is available"),
+    ).toBeVisible();
+
+    const respPromise = page.waitForResponse((r) =>
+      r.url().includes("/api/v1/signup/paid-checkout"),
+    );
+    await page.getByRole("button", { name: "Continue to checkout" }).click();
+    await requestSent;
+
+    await expect(page.getByLabel("Workspace address")).toBeDisabled();
+    await expect(page.locator(".pmw-signout")).toBeEnabled();
+    await page.locator(".pmw-signout").click();
+    await expect(
+      page.getByRole("heading", { name: "Sign up or log in" }),
+    ).toBeVisible();
+    expect(loggedOut).toBe(true);
+
+    // Resolve the stale 201 after sign-out: MUST NOT redirect
+    resolveCheckout({
+      status: 201,
+      body: {
+        intentId: "pi_stale_out12345678901",
+        checkoutUrl: "https://checkout.stripe.com/c/pay/cs_stale_signout",
+        expiresAt: Date.now() + 30 * 60_000,
+      },
+    });
+    await respPromise;
+    await page.evaluate(
+      () => new Promise<void>((r) => queueMicrotask(() => queueMicrotask(r))),
+    );
+
+    expect(page.url()).toBe(`${ORIGIN}/`);
+    await expect(
+      page.getByRole("heading", { name: "Sign up or log in" }),
+    ).toBeVisible();
+    await expect(page.locator("#checkout-stub")).toHaveCount(0);
+    expect(violations).toEqual([]);
+  });
 });
