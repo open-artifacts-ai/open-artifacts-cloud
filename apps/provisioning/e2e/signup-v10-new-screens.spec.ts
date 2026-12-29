@@ -45,6 +45,7 @@ type Scenario = {
   createReady?: { id: string; slug: string };
   createQueued?: { id: string; slug: string };
   openBodies?: unknown[];
+  holdOpen?: Promise<void>;
   workspaces?: Array<{
     installId: string;
     name: string;
@@ -152,6 +153,7 @@ async function mount(page: Page, sc: Scenario): Promise<string[]> {
     if (url.pathname === "/auth/open" && req.method() === "POST") {
       const text = req.postData() ?? "";
       sc.openBodies?.push(text ? JSON.parse(text) : null);
+      if (sc.holdOpen) await sc.holdOpen;
       return json({ url: "https://opened.open-artifacts.app/", silent: true });
     }
     return route.abort();
@@ -523,7 +525,14 @@ test("1-workspace user with canCreate: true lands on Choose a workspace, can mov
 test("1-workspace user with canCreate: false keeps production single-workspace setup flow (no chooser)", async ({
   page,
 }) => {
-  await page.route("https://opened.open-artifacts.app/**", (r) => r.abort());
+  let releaseOpen!: () => void;
+  const holdOpen = new Promise<void>((resolve) => {
+    releaseOpen = resolve;
+  });
+  const openBodies: unknown[] = [];
+  await page.route("https://opened.open-artifacts.app/**", (r) =>
+    r.fulfill({ contentType: "text/html", body: "<h1>Opened</h1>" }),
+  );
   await mount(page, {
     me: true,
     workspaceChooser: true,
@@ -536,11 +545,18 @@ test("1-workspace user with canCreate: false keeps production single-workspace s
       installId: "i00000000001",
     },
     workspaces: SAMPLE_WORKSPACES.slice(0, 1),
+    openBodies,
+    holdOpen,
   });
+  // While /auth/open is held in flight, the returning-owner view stays
+  // mounted on signup.test so the heading assertion cannot race navigation.
   await expect(
     page.getByRole("heading", { name: "Choose a workspace" }),
   ).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Log in" })).toBeVisible();
+  await expect.poll(() => openBodies).toHaveLength(1);
+  releaseOpen();
+  await expect(page.getByRole("heading", { name: "Opened" })).toBeVisible();
 });
 
 test("prod mode (workspaceChooser: false) after a 202 create polls plain /api/v1/signup without ?installId and opens with no installId body (#1178)", async ({
