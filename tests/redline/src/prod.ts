@@ -35,6 +35,11 @@ import {
   notResolved,
 } from "./fetch-timeout.ts";
 import { describeRes } from "./http.ts";
+import {
+  type RetryModeLagOpts,
+  retryModeLag,
+  retryTimeoutMs,
+} from "./inventory-retry.ts";
 import { note } from "./notes.ts";
 import {
   NO_PROD_REASON,
@@ -364,8 +369,10 @@ export interface ProdCleanOpts {
   inventoryBearer?: string | (() => Promise<string>);
   /** Each try's bound on an inventory, /healthz or settings read (tests). */
   readMs?: number;
-  /** The 429 wait (tests). */
+  /** The 429 and mode_lag waits (tests). */
   sleep?: (ms: number) => Promise<void>;
+  /** Clock for bounded mode_lag waits (tests). */
+  now?: () => number;
   /** All 429 waits of the scan together (tests; default CF_429_WAIT_BUDGET_MS). */
   waitBudgetMs?: number;
   /**
@@ -559,11 +566,12 @@ async function read(
   init: RequestInit,
   what: string,
   ms: number,
+  maxTries = 2,
 ): Promise<{ res: Response; text: string }> {
   const u = new URL(url);
   const where = `GET ${routeOf(u.pathname)} host ${hostOf(u.origin)} (prodClean ${what})`;
   let first = "";
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < maxTries; i++) {
     const timeout = AbortSignal.timeout(ms);
     const agent = i > 0 ? freshAgent() : undefined;
     try {
@@ -587,10 +595,14 @@ async function read(
           ? "timeout"
           : noResponseCode(e);
       if (!why) throw e;
-      if (i === 0) {
+      if (i < maxTries - 1) {
         first = why;
         continue;
       }
+      if (maxTries === 1)
+        throw new InfraError(`prodClean ${what} got no response (${why})`, {
+          cause: e,
+        });
       note(`${RETRIED_REQUEST_PREFIX}${first} ${where}; failed again (${why})`);
       throw new InfraError(
         `prodClean ${what} got no response twice (${first}, then ${why})`,
@@ -606,21 +618,31 @@ async function read(
 async function getJson(
   f: typeof fetch,
   url: string,
-  token: string | null,
+  token: string | null | (() => Promise<string>),
   what: string,
   fail: { code: ProdCleanCode; installId?: string },
   ms: number = FETCH_TIMEOUT_MS,
+  modeLagRetry?: RetryModeLagOpts,
 ): Promise<Record<string, unknown>> {
-  const { res, text } = await read(
-    f,
-    url,
-    {
-      redirect: "manual",
-      ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}),
-    },
-    what,
-    ms,
-  );
+  const attempt = async (remainingMs?: () => number) => {
+    const bearer = typeof token === "function" ? await token() : token;
+    const timeoutMs = retryTimeoutMs(ms, remainingMs);
+    const { res, text } = await read(
+      f,
+      url,
+      {
+        redirect: "manual",
+        ...(bearer ? { headers: { authorization: `Bearer ${bearer}` } } : {}),
+      },
+      what,
+      timeoutMs,
+      remainingMs === undefined ? 2 : 1,
+    );
+    return { res, status: res.status, text };
+  };
+  const { res, text } = modeLagRetry
+    ? await retryModeLag(attempt, modeLagRetry)
+    : await attempt();
   if (fail.code === "inventory_bad" && isSchemaMissing(res.status, text))
     throw new InventorySchemaMissing();
   if (res.status !== 200)
@@ -1015,9 +1037,15 @@ async function scan(
     return b;
   };
   const rows = readInstalls(
-    await get(`${p.inventoryUrl}/installs`, await bearerNow(), "inventory", {
-      code: "inventory_bad",
-    }),
+    await getJson(
+      f,
+      `${p.inventoryUrl}/installs`,
+      bearerNow,
+      "inventory",
+      { code: "inventory_bad" },
+      o.readMs,
+      { wait: o.sleep, now: o.now },
+    ),
   );
   const scripts = cfClient({
     accountId: p.accountId,

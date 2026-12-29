@@ -79,6 +79,7 @@ export function makeWorker(deps: { verify: Verify; now: () => number }) {
         }
       } catch {
         // A schema or binding failure: fixed body, nothing echoed.
+        console.error(`inventory ${url.pathname.slice(1)} unexpected`);
         return internal();
       }
     },

@@ -2,10 +2,10 @@
 export interface D1Like {
   prepare(sql: string): {
     bind(...values: unknown[]): {
-      all(): Promise<{ results?: unknown[] }>;
+      all(): Promise<{ success?: boolean; results?: unknown[] }>;
       run(): Promise<unknown>;
     };
-    all(): Promise<{ results?: unknown[] }>;
+    all(): Promise<{ success?: boolean; results?: unknown[] }>;
   };
 }
 
@@ -30,6 +30,7 @@ export const json = (body: unknown, status = 200) =>
 
 /** Fixed bodies: nothing from the request or a verifier ever reaches them. */
 export const unavailable = () => json({ error: "unavailable" }, 503);
+export const modeLag = () => json({ error: "mode_lag" }, 503);
 export const badRequest = () => json({ error: "bad_request" }, 400);
 export const internal = () => json({ error: "internal" }, 500);
 /** Unknown routes and every auth failure alike (auth.ts). */

@@ -893,6 +893,251 @@ describe("prodClean (spec 2026-10-26)", () => {
       expect(r).toEqual(pass);
       expect(seen).toEqual([p]);
     });
+
+    describe("inventory 503 mode_lag retry", () => {
+      it("retries exact 503 mode_lag on /installs until 200 within deadline", async () => {
+        const w = cleanWorld();
+        const { fetch: baseFetch } = await serve(w);
+        let clock = 0;
+        const sleeps: number[] = [];
+        let installsCalls = 0;
+        const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.endsWith("/installs") && ++installsCalls <= 2)
+            return new Response(JSON.stringify({ error: "mode_lag" }), {
+              status: 503,
+              headers: { "content-type": "application/json" },
+            });
+          return baseFetch(input, init);
+        }) as typeof fetch;
+        const r = await prodClean(probe(), {
+          fetch: f,
+          pubkey: PUB,
+          inventoryBearer: JWT,
+          now: () => clock,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+            clock += ms;
+          },
+        });
+        expect(r).toEqual({ level: "pass", releases: 0, installs: 1 });
+        expect(installsCalls).toBe(3);
+        expect(sleeps).toHaveLength(2);
+      });
+
+      it("fails inventory_bad if 503 mode_lag persists past the deadline", async () => {
+        const w = cleanWorld();
+        const { fetch: baseFetch } = await serve(w);
+        let clock = 0;
+        let installsCalls = 0;
+        const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input.toString();
+          if (url.endsWith("/installs")) {
+            installsCalls++;
+            return new Response(JSON.stringify({ error: "mode_lag" }), {
+              status: 503,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return baseFetch(input, init);
+        }) as typeof fetch;
+        expect(
+          await failCode(
+            prodClean(probe(), {
+              fetch: f,
+              pubkey: PUB,
+              inventoryBearer: JWT,
+              now: () => clock,
+              sleep: async (ms) => {
+                clock += ms;
+              },
+            }),
+          ),
+        ).toBe("inventory_bad");
+        expect(installsCalls).toBeGreaterThan(1);
+      });
+
+      it("never retries 503 schema_missing, 500 internal, or 503 unavailable", async () => {
+        const cases = [
+          { status: 503, body: JSON.stringify({ error: "schema_missing" }) },
+          { status: 500, body: JSON.stringify({ error: "internal" }) },
+          { status: 503, body: JSON.stringify({ error: "unavailable" }) },
+        ];
+        for (const c of cases) {
+          const w = cleanWorld();
+          const { fetch: baseFetch } = await serve(w);
+          let installsCalls = 0;
+          const sleeps: number[] = [];
+          const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.endsWith("/installs")) {
+              installsCalls++;
+              return new Response(c.body, {
+                status: c.status,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return baseFetch(input, init);
+          }) as typeof fetch;
+          expect(
+            await failCode(
+              prodClean(probe(), {
+                fetch: f,
+                pubkey: PUB,
+                inventoryBearer: JWT,
+                now: () => 0,
+                sleep: async (ms) => {
+                  sleeps.push(ms);
+                },
+              }),
+            ),
+            c.body,
+          ).toBe("inventory_bad");
+          expect(installsCalls, c.body).toBe(1);
+          expect(sleeps, c.body).toEqual([]);
+        }
+      });
+
+      it("clamps mode_lag retry fetch timeouts to remainingMs and refuses late 200 past the 75s deadline", async () => {
+        const w = cleanWorld();
+        const { fetch: baseFetch } = await serve(w);
+        let clock = 0;
+        let installsCalls = 0;
+        const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+        try {
+          const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.endsWith("/installs")) {
+              installsCalls++;
+              if (installsCalls === 1) {
+                clock = 70_000;
+                return new Response(JSON.stringify({ error: "mode_lag" }), {
+                  status: 503,
+                  headers: { "content-type": "application/json" },
+                });
+              }
+              // Retry starts at 73,000 ms (remaining = 2,000 ms < readMs = 10,000 ms)
+              // and finishes late at 89,000 ms (> 75,000 ms deadline).
+              clock = 89_000;
+              return baseFetch(input, init);
+            }
+            return baseFetch(input, init);
+          }) as typeof fetch;
+          expect(
+            await failCode(
+              prodClean(probe(), {
+                fetch: f,
+                pubkey: PUB,
+                inventoryBearer: JWT,
+                readMs: 10_000,
+                now: () => clock,
+                sleep: async (ms) => {
+                  clock += ms;
+                },
+              }),
+            ),
+          ).toBe("inventory_bad");
+          expect(installsCalls).toBe(2);
+          const timeouts = timeoutSpy.mock.calls.map((c) => c[0]);
+          expect(timeouts).toEqual([10_000, 2_000]);
+        } finally {
+          timeoutSpy.mockRestore();
+        }
+      });
+
+      it("skips sending a post-deadline /installs GET when delayed inventoryBearer refresh exhausts the 75s deadline, and recalculates timeout when partially consumed", async () => {
+        const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+        try {
+          // Exhausted budget: three 21s mode_lag replies at 0/24/48s, retry 4 enters at 72s,
+          // inventoryBearer takes 4s -> clock=76s -> 0 4th GET sent, fails inventory_bad (mode_lag).
+          const w1 = cleanWorld();
+          const { fetch: baseFetch1 } = await serve(w1);
+          let clock = 0;
+          let bearerCalls = 0;
+          let installsCalls = 0;
+          const f1 = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.endsWith("/installs")) {
+              installsCalls++;
+              clock += 21_000;
+              return new Response(JSON.stringify({ error: "mode_lag" }), {
+                status: 503,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return baseFetch1(input, init);
+          }) as typeof fetch;
+          const err = await prodClean(probe(), {
+            fetch: f1,
+            pubkey: PUB,
+            inventoryBearer: async () => {
+              bearerCalls++;
+              if (bearerCalls === 4) clock += 4_000;
+              return JWT;
+            },
+            now: () => clock,
+            sleep: async (ms) => {
+              clock += ms;
+            },
+          }).then(
+            () => null,
+            (e: unknown) => e,
+          );
+          expect(err).toBeInstanceOf(ProdDirty);
+          expect((err as ProdDirty).code).toBe("inventory_bad");
+          expect((err as ProdDirty).message).toContain("status 503");
+          expect(bearerCalls).toBe(4);
+          expect(installsCalls).toBe(3);
+
+          // Partially consumed budget: retry 4 enters at 72s, bearer takes 2s -> clock=74s
+          // -> 4th GET uses recalculated timeoutMs = 1_000 (not stale 3_000) and passes.
+          timeoutSpy.mockClear();
+          const w2 = cleanWorld();
+          const { fetch: baseFetch2 } = await serve(w2);
+          clock = 0;
+          bearerCalls = 0;
+          installsCalls = 0;
+          const f2 = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.endsWith("/installs")) {
+              installsCalls++;
+              if (installsCalls <= 3) {
+                clock += 21_000;
+                return new Response(JSON.stringify({ error: "mode_lag" }), {
+                  status: 503,
+                  headers: { "content-type": "application/json" },
+                });
+              }
+              clock += 500;
+              return baseFetch2(input, init);
+            }
+            return baseFetch2(input, init);
+          }) as typeof fetch;
+          const res = await prodClean(probe(), {
+            fetch: f2,
+            pubkey: PUB,
+            readMs: 10_000,
+            inventoryBearer: async () => {
+              bearerCalls++;
+              if (bearerCalls === 4) clock += 2_000;
+              return JWT;
+            },
+            now: () => clock,
+            sleep: async (ms) => {
+              clock += ms;
+            },
+          });
+          expect(res).toEqual({ level: "pass", releases: 0, installs: 1 });
+          expect(installsCalls).toBe(4);
+          // First 4 AbortSignal.timeout calls are the 4 /installs attempts (10s, 10s, 10s, 1s).
+          expect(timeoutSpy.mock.calls.slice(0, 4).map((c) => c[0])).toEqual([
+            10_000, 10_000, 10_000, 1_000,
+          ]);
+        } finally {
+          timeoutSpy.mockRestore();
+        }
+      });
+    });
   });
 
   it("a redline (or any non-release) variant in prod fails", async () => {

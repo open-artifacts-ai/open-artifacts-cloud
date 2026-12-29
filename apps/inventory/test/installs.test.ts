@@ -1,5 +1,5 @@
 import { InventoryInstallsSchema } from "@oa/provisioning-contract";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 // The real platform schema (every migration) in node:sqlite.
 import {
   install,
@@ -213,7 +213,7 @@ describe("GET /installs", () => {
     },
   );
 
-  it("rejects a stale topology, cross-tenant key, split mode, missing route or unknown value", async () => {
+  it("rejects a stale topology, cross-tenant key, missing route or unknown value", async () => {
     const sq = platformDb();
     install(sq, id("a"), {
       app_host: "a.test",
@@ -222,13 +222,7 @@ describe("GET /installs", () => {
     });
     lifecycle(sq, id("a"), { serving_mode: "serving" });
     const v = `shared:${id("a")}`;
-    for (const value of [
-      id("a"),
-      `shared:${id("b")}`,
-      `paused:${v}`,
-      "junk",
-      "",
-    ]) {
+    for (const value of [id("a"), `shared:${id("b")}`, "junk", ""]) {
       for (const host of ["a.test", "a-c.test"]) {
         const kv = makeKv({ "a.test": v, "a-c.test": v, [host]: value });
         const r = await worker().w.fetch(
@@ -335,5 +329,695 @@ describe("GET /installs", () => {
     await expect(
       getJson(makeEnv({ PLATFORM_DB: db }), "/installs"),
     ).rejects.toThrow("/installs: 500");
+  });
+
+  describe("transient mode_lag vs hard integrity errors and redacted telemetry", () => {
+    const captureErrors = async (fn: () => Promise<Response>) => {
+      const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const res = await fn();
+        const logs = spy.mock.calls.map((c) => c.map(String).join(" "));
+        return { res, logs };
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    const assertNoSecrets = (logs: string[]) => {
+      for (const line of logs) {
+        expect(line).not.toMatch(/i[a-z]{11}/);
+        expect(line).not.toMatch(/\.test/);
+        expect(line).not.toMatch(/secret/);
+      }
+    };
+
+    it("returns 503 mode_lag with redacted telemetry on delayed D1/KV mode updates and split KV modes", async () => {
+      const cases: {
+        name: string;
+        setup: () => {
+          db: ReturnType<typeof sqliteD1>;
+          kv: Record<string, string>;
+        };
+      }[] = [
+        {
+          name: "D1 suspended+paused while KV still serving",
+          setup: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("a"), {
+              suspended_at: 5,
+              suspend_reason: "admin",
+              serving_mode: "paused",
+            });
+            return {
+              db: sqliteD1(sq),
+              kv: { "a.test": id("a"), "a-c.test": id("a") },
+            };
+          },
+        },
+        {
+          name: "D1 serving_mode=serving while KV still paused (resume in flight)",
+          setup: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("a"), { serving_mode: "serving" });
+            return {
+              db: sqliteD1(sq),
+              kv: {
+                "a.test": `paused:${id("a")}`,
+                "a-c.test": `paused:${id("a")}`,
+              },
+            };
+          },
+        },
+        {
+          name: "D1 deleting+closed while KV still serving (delete in flight)",
+          setup: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("a"), {
+              deleted_at: 5,
+              purge_at: 9,
+              serving_mode: "closed",
+            });
+            return {
+              db: sqliteD1(sq),
+              kv: { "a.test": id("a"), "a-c.test": id("a") },
+            };
+          },
+        },
+        {
+          name: "D1 suspended (serving_mode null) while KV still serving",
+          setup: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("a"), {
+              suspended_at: 5,
+              suspend_reason: "admin",
+            });
+            return {
+              db: sqliteD1(sq),
+              kv: { "a.test": id("a"), "a-c.test": id("a") },
+            };
+          },
+        },
+        {
+          name: "two-key KV split mode (app paused, content serving)",
+          setup: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              topology: "shared",
+            });
+            lifecycle(sq, id("a"), { serving_mode: "serving" });
+            return {
+              db: sqliteD1(sq),
+              kv: {
+                "a.test": `paused:shared:${id("a")}`,
+                "a-c.test": `shared:${id("a")}`,
+              },
+            };
+          },
+        },
+        {
+          name: "two-key KV split mode (app serving, content paused)",
+          setup: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              topology: "shared",
+            });
+            lifecycle(sq, id("a"), { serving_mode: "serving" });
+            return {
+              db: sqliteD1(sq),
+              kv: {
+                "a.test": `shared:${id("a")}`,
+                "a-c.test": `paused:shared:${id("a")}`,
+              },
+            };
+          },
+        },
+      ];
+
+      for (const tc of cases) {
+        const { db, kv } = tc.setup();
+        const { res, logs } = await captureErrors(() =>
+          worker().w.fetch(
+            req("/installs", {}, BEARER),
+            makeEnv({ PLATFORM_DB: db, HOSTS: makeKv(kv).kv }),
+          ),
+        );
+        expect(res.status, tc.name).toBe(503);
+        expect(res.headers.get("cache-control"), tc.name).toBe("no-store");
+        expect(await res.json(), tc.name).toEqual({ error: "mode_lag" });
+        expect(logs, tc.name).toEqual(["inventory installs mode_lag"]);
+        assertNoSecrets(logs);
+      }
+    });
+
+    it("hard integrity errors always outrank mode_lag on another row", async () => {
+      const scenarios: {
+        name: string;
+        cause: string;
+        setup: () => {
+          db: ReturnType<typeof sqliteD1>;
+          kv: Record<string, string>;
+        };
+      }[] = [
+        {
+          name: "mode_lag + topology_mismatch",
+          cause: "topology_mismatch",
+          setup: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("a"), { serving_mode: "paused" });
+            install(sq, id("b"), {
+              app_host: "b.test",
+              content_host: "b-c.test",
+              topology: "shared",
+            });
+            lifecycle(sq, id("b"), { serving_mode: "serving" });
+            return {
+              db: sqliteD1(sq),
+              kv: {
+                "a.test": id("a"),
+                "a-c.test": id("a"),
+                "b.test": id("b"),
+                "b-c.test": `shared:${id("b")}`,
+              },
+            };
+          },
+        },
+        {
+          name: "mode_lag + id_mismatch",
+          cause: "id_mismatch",
+          setup: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("a"), { serving_mode: "paused" });
+            install(sq, id("b"), {
+              app_host: "b.test",
+              content_host: "b-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("b"), { serving_mode: "serving" });
+            return {
+              db: sqliteD1(sq),
+              kv: {
+                "a.test": id("a"),
+                "a-c.test": id("a"),
+                "b.test": id("b"),
+                "b-c.test": id("c"),
+              },
+            };
+          },
+        },
+        {
+          name: "mode_lag + missing_route",
+          cause: "missing_route",
+          setup: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("a"), { serving_mode: "paused" });
+            install(sq, id("b"), {
+              app_host: "b.test",
+              content_host: "b-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("b"), { serving_mode: "serving" });
+            return {
+              db: sqliteD1(sq),
+              kv: {
+                "a.test": id("a"),
+                "a-c.test": id("a"),
+                "b.test": id("b"),
+              },
+            };
+          },
+        },
+      ];
+
+      for (const s of scenarios) {
+        const { db, kv } = s.setup();
+        const { res, logs } = await captureErrors(() =>
+          worker().w.fetch(
+            req("/installs", {}, BEARER),
+            makeEnv({ PLATFORM_DB: db, HOSTS: makeKv(kv).kv }),
+          ),
+        );
+        expect(res.status, s.name).toBe(500);
+        expect(await res.json(), s.name).toEqual({ error: "internal" });
+        expect(logs, s.name).toEqual([`inventory installs ${s.cause}`]);
+        assertNoSecrets(logs);
+      }
+    });
+
+    it("logs only fixed redacted cause categories for every hard integrity failure", async () => {
+      const cases: {
+        cause: string;
+        env: () => ReturnType<typeof makeEnv>;
+      }[] = [
+        {
+          cause: "untracked",
+          env: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "1.2.3",
+            });
+            return makeEnv({ PLATFORM_DB: sqliteD1(sq), HOSTS: makeKv({}).kv });
+          },
+        },
+        {
+          cause: "missing_topology",
+          env: () =>
+            makeEnv({
+              PLATFORM_DB: makeDb([
+                {
+                  install_id: id("a"),
+                  app_host: "a.test",
+                  content_host: "a-c.test",
+                  state: "active",
+                  test_hooks: 0,
+                  topology: null,
+                  version: "1.2.3",
+                  serving_mode: "serving",
+                },
+              ]).db,
+              HOSTS: makeKv({ "a.test": id("a"), "a-c.test": id("a") }).kv,
+            }),
+        },
+        {
+          cause: "unknown_route",
+          env: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("a"));
+            return makeEnv({
+              PLATFORM_DB: sqliteD1(sq),
+              HOSTS: makeKv({ "a.test": "junk", "a-c.test": id("a") }).kv,
+            });
+          },
+        },
+        {
+          cause: "missing_route",
+          env: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("a"));
+            return makeEnv({
+              PLATFORM_DB: sqliteD1(sq),
+              HOSTS: makeKv({ "a.test": id("a") }).kv,
+            });
+          },
+        },
+        {
+          cause: "id_mismatch",
+          env: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("a"));
+            return makeEnv({
+              PLATFORM_DB: sqliteD1(sq),
+              HOSTS: makeKv({ "a.test": id("a"), "a-c.test": id("b") }).kv,
+            });
+          },
+        },
+        {
+          cause: "redirect_route",
+          env: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("a"));
+            return makeEnv({
+              PLATFORM_DB: sqliteD1(sq),
+              HOSTS: makeKv({
+                "a.test": JSON.stringify({
+                  id: id("a"),
+                  mode: "redirect",
+                  redirectTo: "docs.acme.com",
+                }),
+                "a-c.test": id("a"),
+              }).kv,
+            });
+          },
+        },
+        {
+          cause: "topology_mismatch",
+          env: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              topology: "shared",
+            });
+            lifecycle(sq, id("a"));
+            return makeEnv({
+              PLATFORM_DB: sqliteD1(sq),
+              HOSTS: makeKv({
+                "a.test": id("a"),
+                "a-c.test": `shared:${id("a")}`,
+              }).kv,
+            });
+          },
+        },
+        {
+          cause: "deleted_serving",
+          env: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              state: "deleted",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("a"), { discarded_at: 5 });
+            return makeEnv({
+              PLATFORM_DB: sqliteD1(sq),
+              HOSTS: makeKv({ "a.test": id("a"), "a-c.test": id("a") }).kv,
+            });
+          },
+        },
+        {
+          cause: "missing_version",
+          env: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "not-a-version",
+            });
+            lifecycle(sq, id("a"));
+            return makeEnv({
+              PLATFORM_DB: sqliteD1(sq),
+              HOSTS: makeKv({ "a.test": id("a"), "a-c.test": id("a") }).kv,
+            });
+          },
+        },
+        {
+          cause: "schema_invalid",
+          env: () =>
+            makeEnv({
+              PLATFORM_DB: makeDb([
+                {
+                  install_id: "not-an-id",
+                  app_host: "a.test",
+                  content_host: "a-c.test",
+                  state: "failed",
+                  test_hooks: 0,
+                  topology: "dedicated",
+                  version: null,
+                  serving_mode: null,
+                },
+              ]).db,
+              HOSTS: makeKv({}).kv,
+            }),
+        },
+        {
+          cause: "d1_error",
+          env: () =>
+            makeEnv({
+              PLATFORM_DB: {
+                prepare(sql: string) {
+                  const stmt = () => ({
+                    async all() {
+                      if (sql === SCHEMA_SQL)
+                        return {
+                          results: [
+                            { name: "installs" },
+                            { name: "install_lifecycle" },
+                            { name: "platform_state" },
+                          ],
+                        };
+                      throw new Error(
+                        `D1 failure for ${id("a")} at secret.test`,
+                      );
+                    },
+                    async run() {
+                      return {};
+                    },
+                  });
+                  return { bind: () => stmt(), ...stmt() };
+                },
+              },
+            }),
+        },
+        {
+          cause: "kv_error",
+          env: () => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("a"));
+            return makeEnv({
+              PLATFORM_DB: sqliteD1(sq),
+              HOSTS: {
+                ...makeKv({}).kv,
+                async get() {
+                  throw new Error(`KV failure for ${id("a")} at secret.test`);
+                },
+              },
+            });
+          },
+        },
+        {
+          cause: "unexpected",
+          env: () =>
+            makeEnv({
+              PLATFORM_DB: {
+                prepare() {
+                  const stmt = () => ({
+                    async all() {
+                      throw new Error(
+                        `schemaCheck failure for ${id("a")} at secret.test`,
+                      );
+                    },
+                    async run() {
+                      return {};
+                    },
+                  });
+                  return { bind: () => stmt(), ...stmt() };
+                },
+              },
+            }),
+        },
+      ];
+
+      for (const tc of cases) {
+        const { res, logs } = await captureErrors(() =>
+          worker().w.fetch(req("/installs", {}, BEARER), tc.env()),
+        );
+        expect(res.status, tc.cause).toBe(500);
+        expect(await res.json(), tc.cause).toEqual({ error: "internal" });
+        expect(logs, tc.cause).toEqual([`inventory installs ${tc.cause}`]);
+        assertNoSecrets(logs);
+      }
+    });
+
+    it("handles staging-scale inventory (~1,750 rows, ~1,715 deleted, >3,100 distinct hosts across >=32 KV chunks)", async () => {
+      const sq = platformDb();
+      const kvEntries: Record<string, string> = {};
+      const makeId = (n: number) => `i${String(n).padStart(11, "0")}`;
+      // 1,715 deleted installs (3,430 distinct host keys, all unmapped in KV)
+      for (let i = 0; i < 1715; i++) {
+        const instId = makeId(i);
+        install(sq, instId, {
+          app_host: `d${i}.test`,
+          content_host: `d${i}-c.test`,
+          state: "deleted",
+        });
+        lifecycle(sq, instId, { discarded_at: 5 });
+      }
+      // 35 active installs (70 distinct host keys, all mapped in KV)
+      for (let i = 1715; i < 1750; i++) {
+        const instId = makeId(i);
+        install(sq, instId, {
+          app_host: `a${i}.test`,
+          content_host: `a${i}-c.test`,
+          version: "1.2.3",
+        });
+        lifecycle(sq, instId, { serving_mode: "serving" });
+        kvEntries[`a${i}.test`] = instId;
+        kvEntries[`a${i}-c.test`] = instId;
+      }
+
+      // Clean read across 35 KV bulk chunks (3,500 distinct hosts / 100 per chunk)
+      const kvClean = makeKv(kvEntries);
+      const okRes = await worker().w.fetch(
+        req("/installs", {}, BEARER),
+        makeEnv({ PLATFORM_DB: sqliteD1(sq), HOSTS: kvClean.kv }),
+      );
+      expect(okRes.status).toBe(200);
+      const okBody = (await okRes.json()) as { installs: unknown[] };
+      expect(okBody.installs).toHaveLength(1750);
+      expect(kvClean.calls.get).toBe(35);
+
+      // Delayed mode update on one active install -> 503 mode_lag
+      const kvLag = makeKv({
+        ...kvEntries,
+        "a1749.test": `paused:${makeId(1749)}`,
+        "a1749-c.test": `paused:${makeId(1749)}`,
+      });
+      const lag = await captureErrors(() =>
+        worker().w.fetch(
+          req("/installs", {}, BEARER),
+          makeEnv({ PLATFORM_DB: sqliteD1(sq), HOSTS: kvLag.kv }),
+        ),
+      );
+      expect(lag.res.status).toBe(503);
+      expect(await lag.res.json()).toEqual({ error: "mode_lag" });
+      expect(lag.logs).toEqual(["inventory installs mode_lag"]);
+      assertNoSecrets(lag.logs);
+
+      // Deleted install still serving in KV -> still detected as 500 deleted_serving
+      const kvDeletedServing = makeKv({
+        ...kvEntries,
+        "d42.test": makeId(42),
+        "d42-c.test": makeId(42),
+      });
+      const delSrv = await captureErrors(() =>
+        worker().w.fetch(
+          req("/installs", {}, BEARER),
+          makeEnv({ PLATFORM_DB: sqliteD1(sq), HOSTS: kvDeletedServing.kv }),
+        ),
+      );
+      expect(delSrv.res.status).toBe(500);
+      expect(await delSrv.res.json()).toEqual({ error: "internal" });
+      expect(delSrv.logs).toEqual(["inventory installs deleted_serving"]);
+      assertNoSecrets(delSrv.logs);
+    });
+
+    it("rejects malformed/non-array or explicitly failed D1 reads as 500 d1_error while preserving empty 200", async () => {
+      const schemaOk = {
+        results: [
+          { name: "installs" },
+          { name: "install_lifecycle" },
+          { name: "platform_state" },
+        ],
+      };
+      const dbWith = (untrackedRes: unknown, installsRes: unknown) => ({
+        prepare(sql: string) {
+          const stmt = () => ({
+            async all() {
+              if (sql === SCHEMA_SQL) return schemaOk;
+              if (sql === UNTRACKED_SQL) return untrackedRes;
+              if (sql === INSTALLS_SQL) return installsRes;
+              return { results: [] };
+            },
+            async run() {
+              return {};
+            },
+          });
+          return { bind: () => stmt(), ...stmt() };
+        },
+      });
+
+      const badCases: {
+        name: string;
+        untrackedRes: unknown;
+        installsRes: unknown;
+      }[] = [
+        {
+          name: "UNTRACKED_SQL returns {}",
+          untrackedRes: {},
+          installsRes: { success: true, results: [] },
+        },
+        {
+          name: "UNTRACKED_SQL returns { success: false, results: [] }",
+          untrackedRes: { success: false, results: [] },
+          installsRes: { success: true, results: [] },
+        },
+        {
+          name: "INSTALLS_SQL returns {}",
+          untrackedRes: { success: true, results: [] },
+          installsRes: {},
+        },
+        {
+          name: "INSTALLS_SQL returns { success: false, results: [] }",
+          untrackedRes: { success: true, results: [] },
+          installsRes: { success: false, results: [] },
+        },
+      ];
+
+      for (const tc of badCases) {
+        const { res, logs } = await captureErrors(() =>
+          worker().w.fetch(
+            req("/installs", {}, BEARER),
+            makeEnv({
+              PLATFORM_DB: dbWith(tc.untrackedRes, tc.installsRes) as never,
+              HOSTS: makeKv({}).kv,
+            }),
+          ),
+        );
+        expect(res.status, tc.name).toBe(500);
+        expect(await res.json(), tc.name).toEqual({ error: "internal" });
+        expect(logs, tc.name).toEqual(["inventory installs d1_error"]);
+        assertNoSecrets(logs);
+      }
+
+      // Real empty DB ({ success: true, results: [] }) remains valid 200 empty list.
+      const ok = await worker().w.fetch(
+        req("/installs", {}, BEARER),
+        makeEnv({
+          PLATFORM_DB: dbWith(
+            { success: true, results: [] },
+            { success: true, results: [] },
+          ) as never,
+          HOSTS: makeKv({}).kv,
+        }),
+      );
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toEqual({ topologyVersion: 1, installs: [] });
+    });
   });
 });

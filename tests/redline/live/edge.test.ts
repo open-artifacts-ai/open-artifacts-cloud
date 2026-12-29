@@ -16,6 +16,7 @@ import {
   sessionCred,
   withCred,
 } from "../src/http.ts";
+import { retryModeLag, retryTimeoutMs } from "../src/inventory-retry.ts";
 import { allMarkers, prepareSide, type Side } from "../src/refused.ts";
 import { noInventoryReason, proof } from "../src/report.ts";
 import {
@@ -153,11 +154,19 @@ describe("mapping integrity", () => {
 async function inventory(path: string): Promise<unknown> {
   const inv = T.inventory;
   if (!inv) throw new Error("no inventory configured");
-  const res = await fetchT(`${inv.url}${path}`, {
-    redirect: "manual",
-    headers: { authorization: `Bearer ${await inventoryBearer(inv)}` },
-  });
-  const text = await readBody(res);
+  const get = async (remainingMs?: () => number) => {
+    const bearer = await inventoryBearer(inv);
+    const timeoutMs = retryTimeoutMs(TIMEOUT_MS, remainingMs);
+    const res = await fetch(`${inv.url}${path}`, {
+      redirect: "manual",
+      headers: { authorization: `Bearer ${bearer}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await readBody(res);
+    return { res, status: res.status, text };
+  };
+  const { res, text } =
+    path === "/installs" ? await retryModeLag(get) : await get();
   if (res.status !== 200)
     throw new Error(
       `inventory ${path.split("?")[0]}: ${describeRes(res, text)}`,
