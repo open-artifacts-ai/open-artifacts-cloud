@@ -150,6 +150,8 @@ for (const colorScheme of ["light", "dark"] as const) {
         ),
       ).toBeVisible();
       await expect(page.getByText("Use your Google account.")).toHaveCount(0);
+      await expect(page.locator(".panel .fine")).toHaveCount(0);
+      await expect(page.locator(".panel")).not.toContainText("Solo:");
 
       const google = page.getByRole("link", { name: "Continue with Google" });
       const ms = page.getByRole("link", { name: "Continue with Microsoft" });
