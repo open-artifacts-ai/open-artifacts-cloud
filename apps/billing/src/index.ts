@@ -124,7 +124,32 @@ import {
   type Env as OaEnv,
   TRIAL_MS,
 } from "@oa/provision/names";
+import {
+  type BindPaidSignupInstallError,
+  type BindPaidSignupInstallResult,
+  type CreatePaidSignupCheckoutError,
+  type CreatePaidSignupCheckoutInput,
+  type CreatePaidSignupCheckoutResult,
+  maybeHandlePaidSignupWebhook,
+  operatorBindPaidSignupInstall,
+  operatorCreatePaidSignupCheckout,
+  operatorGetPaidSignupStatus,
+  type PaidSignupStatus,
+  type PaidSignupStatusResult,
+  type PaidSignupTier,
+} from "./paid-signup.js";
 import { isClockInstall } from "./test-clock.js";
+
+export type {
+  BindPaidSignupInstallError,
+  BindPaidSignupInstallResult,
+  CreatePaidSignupCheckoutError,
+  CreatePaidSignupCheckoutInput,
+  CreatePaidSignupCheckoutResult,
+  PaidSignupStatus,
+  PaidSignupStatusResult,
+  PaidSignupTier,
+};
 
 /** Dashboard page Checkout and the portal return to. */
 const PLAN_PATH = "/settings/plan";
@@ -2002,7 +2027,7 @@ async function operatorTiersOf(
  * The Provisioning API's operator RPC (a service binding with
  * `entrypoint: "BillingOperatorRpc"`): its own entrypoint, so the one Worker
  * that may comp a tier cannot start a Solo trial and the provisioner cannot
- * comp. Exactly two methods (a test pins the prototype).
+ * comp. Every public method is pinned by a prototype test.
  */
 export class BillingOperatorRpc extends WorkerEntrypoint<Env> {
   setTier(install: string, tier: SetTierTier): Promise<SetTierResult> {
@@ -2019,6 +2044,26 @@ export class BillingOperatorRpc extends WorkerEntrypoint<Env> {
     key: string,
   ): Promise<CreditReferralResult> {
     return operatorCreditReferral(this.env, install, cents, key);
+  }
+
+  createPaidSignupCheckout(
+    req: CreatePaidSignupCheckoutInput,
+  ): Promise<CreatePaidSignupCheckoutResult> {
+    return operatorCreatePaidSignupCheckout(this.env, req, pricesCollide);
+  }
+
+  getPaidSignupStatus(
+    intentId: string,
+    opts?: { reconcile?: boolean },
+  ): Promise<PaidSignupStatusResult> {
+    return operatorGetPaidSignupStatus(this.env, intentId, opts);
+  }
+
+  bindPaidSignupInstall(
+    intentId: string,
+    installId: string,
+  ): Promise<BindPaidSignupInstallResult> {
+    return operatorBindPaidSignupInstall(this.env, intentId, installId);
   }
 }
 
@@ -3497,6 +3542,12 @@ export default {
         console.error("billing webhook config");
         return bad("config", 500);
       }
+      const paidSignupRes = await maybeHandlePaidSignupWebhook(
+        req,
+        env,
+        Date.now(),
+      );
+      if (paidSignupRes) return paidSignupRes;
       // The body is read again after the webhook, only to learn that a
       // checkout completed (#2580): the stored member count is then applied.
       const declared = Number(req.headers.get("content-length") ?? 0);

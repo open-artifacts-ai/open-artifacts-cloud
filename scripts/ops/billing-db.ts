@@ -53,6 +53,7 @@ export const TABLES: Record<string, string> = {
   contact_requests: "0011_contacts.sql",
   ai_topups: "0012_ai_credits.sql",
   ai_auto_reload: "0012_ai_credits.sql",
+  paid_signups: "0015_paid_signups.sql",
 };
 const quote = (s: string) => `'${s.replaceAll("'", "''")}'`;
 
