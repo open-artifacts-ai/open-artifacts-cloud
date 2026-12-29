@@ -561,6 +561,70 @@ describe("v10 auth screens route review (#1144)", () => {
   });
 });
 
+describe("Apple auth-broker callback route review (#1165)", () => {
+  const publicRule: Rule = { auth: "public" };
+  const flags = { preview: disabled };
+  const base = contract({ runtimeFlags: flags });
+
+  function accepts(route: string, rule: Rule = publicRule) {
+    const next = contract({
+      runtimeFlags: flags,
+      routes: { [route]: rule },
+    });
+    return report(base, next).ok;
+  }
+
+  it("accepts only the exact reviewed public rule for GET /auth/callback/apple", () => {
+    const key = "GET /auth/callback/apple";
+    expect(accepts(key)).toBe(true);
+    expect(accepts(`${key}/extra`)).toBe(false);
+    for (const altered of [
+      { auth: "public", interactive: true },
+      { auth: "public", readOnlyToken: true },
+      { auth: "public", team: true },
+      { auth: "public", runtimeFlags: ["preview"] },
+      { auth: "user" },
+      { auth: "signed" },
+      { auth: "oauth-provider" },
+      { auth: "org", action: "settings.manage" },
+      { auth: "artifact", action: "view" },
+    ] satisfies Rule[]) {
+      expect(accepts(key, altered), JSON.stringify(altered)).toBe(false);
+    }
+  });
+
+  it("rejects other methods and sibling paths", () => {
+    for (const route of [
+      "POST /auth/callback/apple",
+      "PUT /auth/callback/apple",
+      "DELETE /auth/callback/apple",
+      "PATCH /auth/callback/apple",
+      "HEAD /auth/callback/apple",
+      "GET /auth/callback/apple/extra",
+      "GET /auth/callback/other",
+      "GET /auth/login/apple",
+    ]) {
+      expect(accepts(route), route).toBe(false);
+    }
+  });
+
+  it("rejects unreviewed methods on /auth/callback/apple even with an authenticated user rule", () => {
+    const userRule: Rule = { auth: "user" };
+    const baseWithUserPrecedent = contract({
+      runtimeFlags: flags,
+      routes: { "GET /api/v1/prior": userRule },
+    });
+    for (const method of ["POST", "PUT", "PATCH", "DELETE", "HEAD", "ALL"]) {
+      const route = `${method} /auth/callback/apple`;
+      const next = contract({
+        ...baseWithUserPrecedent,
+        routes: { ...baseWithUserPrecedent.routes, [route]: userRule },
+      });
+      expect(report(baseWithUserPrecedent, next).ok, route).toBe(false);
+    }
+  });
+});
+
 describe("v0.677.0 flag retirements and removals (#1137)", () => {
   it("accepts retiring memory.enabled (beta, default-off) and stripping only it from memory routes and tools", () => {
     const proposalRoutes: Record<string, Rule> = {
