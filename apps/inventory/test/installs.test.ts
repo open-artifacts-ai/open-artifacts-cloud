@@ -1019,5 +1019,477 @@ describe("GET /installs", () => {
       expect(ok.status).toBe(200);
       expect(await ok.json()).toEqual({ topologyVersion: 1, installs: [] });
     });
+
+    it("returns 503 mode_lag for mid-purge split KV key on deleting/deleted installs with closed/unmapped serving_mode", async () => {
+      for (const state of ["deleting", "deleted"] as const) {
+        for (const serving_mode of ["closed", "unmapped"] as const) {
+          for (const dir of ["app_missing", "content_missing"] as const) {
+            for (const topology of ["dedicated", "shared"] as const) {
+              const label = `${state} serving_mode=${String(serving_mode)} ${dir} ${topology}`;
+              const sq = platformDb();
+              install(sq, id("a"), {
+                app_host: "a.test",
+                content_host: "a-c.test",
+                topology,
+                state: state === "deleted" ? "deleted" : "active",
+              });
+              lifecycle(sq, id("a"), {
+                ...(state === "deleting"
+                  ? { deleted_at: 5, purge_at: 9 }
+                  : { discarded_at: 5 }),
+                serving_mode,
+              });
+              const closedVal =
+                topology === "shared"
+                  ? `closed:shared:${id("a")}`
+                  : `closed:${id("a")}`;
+              const kv: Record<string, string> =
+                dir === "app_missing"
+                  ? { "a-c.test": closedVal }
+                  : { "a.test": closedVal };
+              const { res, logs } = await captureErrors(() =>
+                worker().w.fetch(
+                  req("/installs", {}, BEARER),
+                  makeEnv({ PLATFORM_DB: sqliteD1(sq), HOSTS: makeKv(kv).kv }),
+                ),
+              );
+              expect(res.status, label).toBe(503);
+              expect(res.headers.get("cache-control"), label).toBe("no-store");
+              expect(await res.json(), label).toEqual({ error: "mode_lag" });
+              expect(logs, label).toEqual(["inventory installs mode_lag"]);
+              assertNoSecrets(logs);
+            }
+          }
+        }
+      }
+    });
+
+    it("preserves hard 500 missing_route for split KV keys on non-purge states, active/null serving_mode, or non-closed remaining route", async () => {
+      const cases: {
+        name: string;
+        db: ReturnType<typeof makeDb>["db"] | ReturnType<typeof sqliteD1>;
+        kv: Record<string, string>;
+      }[] = [];
+
+      const bothDirs = (
+        namePrefix: string,
+        db: ReturnType<typeof makeDb>["db"] | ReturnType<typeof sqliteD1>,
+        val: string,
+      ) => {
+        cases.push(
+          { name: `${namePrefix} (app missing)`, db, kv: { "a-c.test": val } },
+          {
+            name: `${namePrefix} (content missing)`,
+            db,
+            kv: { "a.test": val },
+          },
+        );
+      };
+
+      // provisioning with one null + one route (both directions)
+      {
+        const sq = platformDb();
+        install(sq, id("a"), {
+          app_host: "a.test",
+          content_host: "a-c.test",
+          state: "creating",
+        });
+        lifecycle(sq, id("a"));
+        job(sq, id("a"), { status: "running" });
+        bothDirs("provisioning closed", sqliteD1(sq), `closed:${id("a")}`);
+        bothDirs("provisioning serving", sqliteD1(sq), id("a"));
+      }
+
+      // active with one null + one route (both directions)
+      {
+        const sq = platformDb();
+        install(sq, id("a"), {
+          app_host: "a.test",
+          content_host: "a-c.test",
+          version: "1.2.3",
+        });
+        lifecycle(sq, id("a"), { serving_mode: "serving" });
+        bothDirs("active serving", sqliteD1(sq), id("a"));
+        bothDirs("active closed", sqliteD1(sq), `closed:${id("a")}`);
+      }
+
+      // suspended with one null + one route (both directions)
+      {
+        const sq = platformDb();
+        install(sq, id("a"), {
+          app_host: "a.test",
+          content_host: "a-c.test",
+          version: "1.2.3",
+        });
+        lifecycle(sq, id("a"), {
+          suspended_at: 5,
+          suspend_reason: "admin",
+          serving_mode: "paused",
+        });
+        bothDirs("suspended paused", sqliteD1(sq), `paused:${id("a")}`);
+        bothDirs("suspended closed", sqliteD1(sq), `closed:${id("a")}`);
+      }
+
+      // deleting / deleted with serving_mode = "serving", "paused", or null
+      for (const state of ["deleting", "deleted"] as const) {
+        for (const serving_mode of ["serving", "paused", null] as const) {
+          const sq = platformDb();
+          install(sq, id("a"), {
+            app_host: "a.test",
+            content_host: "a-c.test",
+            state: state === "deleted" ? "deleted" : "active",
+          });
+          lifecycle(sq, id("a"), {
+            ...(state === "deleting"
+              ? { deleted_at: 5, purge_at: 9 }
+              : { discarded_at: 5 }),
+            serving_mode,
+          });
+          bothDirs(
+            `${state} serving_mode=${String(serving_mode)}`,
+            sqliteD1(sq),
+            `closed:${id("a")}`,
+          );
+        }
+      }
+
+      // deleting with one null + one serving or paused route
+      {
+        const sq = platformDb();
+        install(sq, id("a"), {
+          app_host: "a.test",
+          content_host: "a-c.test",
+        });
+        lifecycle(sq, id("a"), {
+          deleted_at: 5,
+          purge_at: 9,
+          serving_mode: "closed",
+        });
+        bothDirs("deleting serving route", sqliteD1(sq), id("a"));
+        bothDirs("deleting paused route", sqliteD1(sq), `paused:${id("a")}`);
+      }
+
+      // deleted with one null + one paused route
+      {
+        const sq = platformDb();
+        install(sq, id("a"), {
+          app_host: "a.test",
+          content_host: "a-c.test",
+          state: "deleted",
+        });
+        lifecycle(sq, id("a"), { discarded_at: 5, serving_mode: "closed" });
+        bothDirs("deleted paused route", sqliteD1(sq), `paused:${id("a")}`);
+      }
+
+      for (const tc of cases) {
+        const { res, logs } = await captureErrors(() =>
+          worker().w.fetch(
+            req("/installs", {}, BEARER),
+            makeEnv({ PLATFORM_DB: tc.db, HOSTS: makeKv(tc.kv).kv }),
+          ),
+        );
+        expect(res.status, tc.name).toBe(500);
+        expect(await res.json(), tc.name).toEqual({ error: "internal" });
+        expect(logs, tc.name).toEqual(["inventory installs missing_route"]);
+        assertNoSecrets(logs);
+      }
+    });
+
+    it("preserves hard 500 deleted_serving, id_mismatch, redirect_route, topology_mismatch, and half-null DB host on split KV keys", async () => {
+      const cases: {
+        name: string;
+        cause: string;
+        db: ReturnType<typeof makeDb>["db"] | ReturnType<typeof sqliteD1>;
+        kv: Record<string, string>;
+      }[] = [];
+
+      // deleted + one null + one serving route -> deleted_serving (both directions)
+      {
+        const sq = platformDb();
+        install(sq, id("a"), {
+          app_host: "a.test",
+          content_host: "a-c.test",
+          state: "deleted",
+        });
+        lifecycle(sq, id("a"), { discarded_at: 5, serving_mode: "closed" });
+        cases.push(
+          {
+            name: "deleted_serving (app missing, content serving)",
+            cause: "deleted_serving",
+            db: sqliteD1(sq),
+            kv: { "a-c.test": id("a") },
+          },
+          {
+            name: "deleted_serving (app serving, content missing)",
+            cause: "deleted_serving",
+            db: sqliteD1(sq),
+            kv: { "a.test": id("a") },
+          },
+        );
+      }
+
+      // deleting + single present route with wrong installId -> id_mismatch (both directions)
+      {
+        const sq = platformDb();
+        install(sq, id("a"), {
+          app_host: "a.test",
+          content_host: "a-c.test",
+        });
+        lifecycle(sq, id("a"), {
+          deleted_at: 5,
+          purge_at: 9,
+          serving_mode: "closed",
+        });
+        cases.push(
+          {
+            name: "deleting id_mismatch (app missing)",
+            cause: "id_mismatch",
+            db: sqliteD1(sq),
+            kv: { "a-c.test": `closed:${id("b")}` },
+          },
+          {
+            name: "deleting id_mismatch (content missing)",
+            cause: "id_mismatch",
+            db: sqliteD1(sq),
+            kv: { "a.test": `closed:${id("b")}` },
+          },
+        );
+      }
+
+      // deleting/deleted + single present redirect route -> redirect_route (both directions)
+      for (const state of ["deleting", "deleted"] as const) {
+        const sq = platformDb();
+        install(sq, id("a"), {
+          app_host: "a.test",
+          content_host: "a-c.test",
+          state: state === "deleted" ? "deleted" : "active",
+        });
+        lifecycle(sq, id("a"), {
+          ...(state === "deleting"
+            ? { deleted_at: 5, purge_at: 9 }
+            : { discarded_at: 5 }),
+          serving_mode: "closed",
+        });
+        const redirectVal = JSON.stringify({
+          id: id("a"),
+          mode: "redirect",
+          redirectTo: "docs.acme.com",
+        });
+        cases.push(
+          {
+            name: `${state} redirect_route (app missing)`,
+            cause: "redirect_route",
+            db: sqliteD1(sq),
+            kv: { "a-c.test": redirectVal },
+          },
+          {
+            name: `${state} redirect_route (content missing)`,
+            cause: "redirect_route",
+            db: sqliteD1(sq),
+            kv: { "a.test": redirectVal },
+          },
+        );
+      }
+
+      // deleting/deleted + single present route with wrong topology -> topology_mismatch (both directions)
+      for (const state of ["deleting", "deleted"] as const) {
+        const sq = platformDb();
+        install(sq, id("a"), {
+          app_host: "a.test",
+          content_host: "a-c.test",
+          topology: "shared",
+          state: state === "deleted" ? "deleted" : "active",
+        });
+        lifecycle(sq, id("a"), {
+          ...(state === "deleting"
+            ? { deleted_at: 5, purge_at: 9 }
+            : { discarded_at: 5 }),
+          serving_mode: "closed",
+        });
+        cases.push(
+          {
+            name: `${state} topology_mismatch (app missing)`,
+            cause: "topology_mismatch",
+            db: sqliteD1(sq),
+            kv: { "a-c.test": `closed:${id("a")}` },
+          },
+          {
+            name: `${state} topology_mismatch (content missing)`,
+            cause: "topology_mismatch",
+            db: sqliteD1(sq),
+            kv: { "a.test": `closed:${id("a")}` },
+          },
+        );
+      }
+
+      // One DB hostname null (app_host = null or content_host = null) -> hard 500
+      for (const [app_host, content_host, kv] of [
+        ["a.test", null, { "a.test": `closed:${id("a")}` }],
+        [null, "a-c.test", { "a-c.test": `closed:${id("a")}` }],
+      ] as const) {
+        cases.push({
+          name: `half-null DB host (app_host=${String(app_host)}, content_host=${String(content_host)})`,
+          cause: "missing_route",
+          db: makeDb([
+            {
+              install_id: id("a"),
+              app_host,
+              content_host,
+              state: "deleted",
+              test_hooks: 0,
+              topology: "dedicated",
+              version: null,
+              serving_mode: "closed",
+            },
+          ]).db,
+          kv: { ...kv },
+        });
+      }
+
+      for (const tc of cases) {
+        const { res, logs } = await captureErrors(() =>
+          worker().w.fetch(
+            req("/installs", {}, BEARER),
+            makeEnv({ PLATFORM_DB: tc.db, HOSTS: makeKv(tc.kv).kv }),
+          ),
+        );
+        expect(res.status, tc.name).toBe(500);
+        expect(await res.json(), tc.name).toEqual({ error: "internal" });
+        expect(logs, tc.name).toEqual([`inventory installs ${tc.cause}`]);
+        assertNoSecrets(logs);
+      }
+    });
+
+    it("hard-error precedence outranks mid-purge split mode_lag on another row", async () => {
+      const scenarios: {
+        name: string;
+        cause: string;
+        db: ReturnType<typeof makeDb>["db"] | ReturnType<typeof sqliteD1>;
+        kv: Record<string, string>;
+      }[] = [
+        {
+          name: "split purge mode_lag + missing_route",
+          cause: "missing_route",
+          db: (() => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              state: "deleted",
+            });
+            lifecycle(sq, id("a"), { discarded_at: 5, serving_mode: "closed" });
+            install(sq, id("b"), {
+              app_host: "b.test",
+              content_host: "b-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("b"), { serving_mode: "serving" });
+            return sqliteD1(sq);
+          })(),
+          kv: {
+            "a.test": `closed:${id("a")}`,
+            "b.test": id("b"),
+          },
+        },
+        {
+          name: "split purge mode_lag + id_mismatch",
+          cause: "id_mismatch",
+          db: (() => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+            });
+            lifecycle(sq, id("a"), {
+              deleted_at: 5,
+              purge_at: 9,
+              serving_mode: "closed",
+            });
+            install(sq, id("b"), {
+              app_host: "b.test",
+              content_host: "b-c.test",
+              version: "1.2.3",
+            });
+            lifecycle(sq, id("b"), { serving_mode: "serving" });
+            return sqliteD1(sq);
+          })(),
+          kv: {
+            "a-c.test": `closed:${id("a")}`,
+            "b.test": id("b"),
+            "b-c.test": id("c"),
+          },
+        },
+        {
+          name: "split purge mode_lag + topology_mismatch",
+          cause: "topology_mismatch",
+          db: (() => {
+            const sq = platformDb();
+            install(sq, id("a"), {
+              app_host: "a.test",
+              content_host: "a-c.test",
+              state: "deleted",
+            });
+            lifecycle(sq, id("a"), {
+              discarded_at: 5,
+              serving_mode: "unmapped",
+            });
+            install(sq, id("b"), {
+              app_host: "b.test",
+              content_host: "b-c.test",
+              topology: "shared",
+            });
+            lifecycle(sq, id("b"), { serving_mode: "serving" });
+            return sqliteD1(sq);
+          })(),
+          kv: {
+            "a.test": `closed:${id("a")}`,
+            "b.test": id("b"),
+            "b-c.test": `shared:${id("b")}`,
+          },
+        },
+        {
+          name: "split purge mode_lag + schema_invalid",
+          cause: "schema_invalid",
+          db: makeDb([
+            {
+              install_id: id("a"),
+              app_host: "a.test",
+              content_host: "a-c.test",
+              state: "deleted",
+              test_hooks: 0,
+              topology: "dedicated",
+              version: null,
+              serving_mode: "closed",
+            },
+            {
+              install_id: "not-an-id",
+              app_host: "b.test",
+              content_host: "b-c.test",
+              state: "failed",
+              test_hooks: 0,
+              topology: "dedicated",
+              version: null,
+              serving_mode: null,
+            },
+          ]).db,
+          kv: {
+            "a-c.test": `closed:${id("a")}`,
+          },
+        },
+      ];
+
+      for (const s of scenarios) {
+        const { res, logs } = await captureErrors(() =>
+          worker().w.fetch(
+            req("/installs", {}, BEARER),
+            makeEnv({ PLATFORM_DB: s.db, HOSTS: makeKv(s.kv).kv }),
+          ),
+        );
+        expect(res.status, s.name).toBe(500);
+        expect(await res.json(), s.name).toEqual({ error: "internal" });
+        expect(logs, s.name).toEqual([`inventory installs ${s.cause}`]);
+        assertNoSecrets(logs);
+      }
+    });
   });
 });
