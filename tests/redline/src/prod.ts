@@ -35,7 +35,11 @@ import {
   notResolved,
 } from "./fetch-timeout.ts";
 import { describeRes } from "./http.ts";
-import { type RetryModeLagOpts, retryModeLag } from "./inventory-retry.ts";
+import {
+  type RetryModeLagOpts,
+  retryModeLag,
+  retryTimeoutMs,
+} from "./inventory-retry.ts";
 import { note } from "./notes.ts";
 import {
   NO_PROD_REASON,
@@ -620,10 +624,9 @@ async function getJson(
   ms: number = FETCH_TIMEOUT_MS,
   modeLagRetry?: RetryModeLagOpts,
 ): Promise<Record<string, unknown>> {
-  const attempt = async (remainingMs?: number) => {
+  const attempt = async (remainingMs?: () => number) => {
     const bearer = typeof token === "function" ? await token() : token;
-    const timeoutMs =
-      remainingMs === undefined ? ms : Math.min(ms, remainingMs);
+    const timeoutMs = retryTimeoutMs(ms, remainingMs);
     const { res, text } = await read(
       f,
       url,

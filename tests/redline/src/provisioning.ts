@@ -25,7 +25,7 @@ import {
   notResolved,
 } from "./fetch-timeout.ts";
 import { RETRY_BACKOFF_MS, safeCode } from "./http.ts";
-import { retryModeLag } from "./inventory-retry.ts";
+import { retryModeLag, retryTimeoutMs } from "./inventory-retry.ts";
 import { note } from "./notes.ts";
 import { PROD_ADMIN_ORIGIN } from "./prod.ts";
 import { NIGHTLY_NA_REASON, PRE_PROD_REASON } from "./report.ts";
@@ -535,14 +535,18 @@ export class Run {
     if (!this.c.inventory || !this.io.stgInventoryJwt)
       throw new ProbeFail("no staging inventory configured");
     const stgJwt = this.io.stgInventoryJwt;
-    const get = async (remainingMs?: number) =>
-      this.raw(`${this.c.inventory}${path}`, {
-        auth: { bearer: await stgJwt() },
+    const get = async (remainingMs?: () => number) => {
+      const bearer = await stgJwt();
+      const timeoutMs =
+        remainingMs !== undefined
+          ? retryTimeoutMs(FETCH_TIMEOUT_MS, remainingMs)
+          : undefined;
+      return this.raw(`${this.c.inventory}${path}`, {
+        auth: { bearer },
         read: remainingMs === undefined,
-        ...(remainingMs !== undefined
-          ? { timeoutMs: Math.min(FETCH_TIMEOUT_MS, remainingMs) }
-          : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       });
+    };
     const r =
       path === "/installs"
         ? await retryModeLag(get, { now: this.io.now, wait: this.io.wait })
@@ -657,13 +661,17 @@ export async function checkStagingInventory(run: Run): Promise<void> {
     "P27 wrong audience",
   );
   const res = await retryModeLag(
-    async (remainingMs) =>
-      run.raw(u, {
-        auth: { bearer: await stgJwt() },
-        ...(remainingMs !== undefined
-          ? { timeoutMs: Math.min(FETCH_TIMEOUT_MS, remainingMs) }
-          : {}),
-      }),
+    async (remainingMs) => {
+      const bearer = await stgJwt();
+      const timeoutMs =
+        remainingMs !== undefined
+          ? retryTimeoutMs(FETCH_TIMEOUT_MS, remainingMs)
+          : undefined;
+      return run.raw(u, {
+        auth: { bearer },
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      });
+    },
     { now: run.io.now, wait: run.io.wait },
   );
   expect(res, 200, "P27 correct");

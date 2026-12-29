@@ -1044,6 +1044,99 @@ describe("prodClean (spec 2026-10-26)", () => {
           timeoutSpy.mockRestore();
         }
       });
+
+      it("skips sending a post-deadline /installs GET when delayed inventoryBearer refresh exhausts the 75s deadline, and recalculates timeout when partially consumed", async () => {
+        const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+        try {
+          // Exhausted budget: three 21s mode_lag replies at 0/24/48s, retry 4 enters at 72s,
+          // inventoryBearer takes 4s -> clock=76s -> 0 4th GET sent, fails inventory_bad (mode_lag).
+          const w1 = cleanWorld();
+          const { fetch: baseFetch1 } = await serve(w1);
+          let clock = 0;
+          let bearerCalls = 0;
+          let installsCalls = 0;
+          const f1 = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.endsWith("/installs")) {
+              installsCalls++;
+              clock += 21_000;
+              return new Response(JSON.stringify({ error: "mode_lag" }), {
+                status: 503,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return baseFetch1(input, init);
+          }) as typeof fetch;
+          const err = await prodClean(probe(), {
+            fetch: f1,
+            pubkey: PUB,
+            inventoryBearer: async () => {
+              bearerCalls++;
+              if (bearerCalls === 4) clock += 4_000;
+              return JWT;
+            },
+            now: () => clock,
+            sleep: async (ms) => {
+              clock += ms;
+            },
+          }).then(
+            () => null,
+            (e: unknown) => e,
+          );
+          expect(err).toBeInstanceOf(ProdDirty);
+          expect((err as ProdDirty).code).toBe("inventory_bad");
+          expect((err as ProdDirty).message).toContain("status 503");
+          expect(bearerCalls).toBe(4);
+          expect(installsCalls).toBe(3);
+
+          // Partially consumed budget: retry 4 enters at 72s, bearer takes 2s -> clock=74s
+          // -> 4th GET uses recalculated timeoutMs = 1_000 (not stale 3_000) and passes.
+          timeoutSpy.mockClear();
+          const w2 = cleanWorld();
+          const { fetch: baseFetch2 } = await serve(w2);
+          clock = 0;
+          bearerCalls = 0;
+          installsCalls = 0;
+          const f2 = (async (input: RequestInfo | URL, init?: RequestInit) => {
+            const url = typeof input === "string" ? input : input.toString();
+            if (url.endsWith("/installs")) {
+              installsCalls++;
+              if (installsCalls <= 3) {
+                clock += 21_000;
+                return new Response(JSON.stringify({ error: "mode_lag" }), {
+                  status: 503,
+                  headers: { "content-type": "application/json" },
+                });
+              }
+              clock += 500;
+              return baseFetch2(input, init);
+            }
+            return baseFetch2(input, init);
+          }) as typeof fetch;
+          const res = await prodClean(probe(), {
+            fetch: f2,
+            pubkey: PUB,
+            readMs: 10_000,
+            inventoryBearer: async () => {
+              bearerCalls++;
+              if (bearerCalls === 4) clock += 2_000;
+              return JWT;
+            },
+            now: () => clock,
+            sleep: async (ms) => {
+              clock += ms;
+            },
+          });
+          expect(res).toEqual({ level: "pass", releases: 0, installs: 1 });
+          expect(installsCalls).toBe(4);
+          // First 4 AbortSignal.timeout calls are the 4 /installs attempts (10s, 10s, 10s, 1s).
+          expect(timeoutSpy.mock.calls.slice(0, 4).map((c) => c[0])).toEqual([
+            10_000, 10_000, 10_000, 1_000,
+          ]);
+        } finally {
+          timeoutSpy.mockRestore();
+        }
+      });
     });
   });
 

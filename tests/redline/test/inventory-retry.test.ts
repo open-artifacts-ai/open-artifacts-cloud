@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { isModeLag, retryModeLag } from "../src/inventory-retry.ts";
+import {
+  isModeLag,
+  ModeLagDeadlineError,
+  retryModeLag,
+  retryTimeoutMs,
+} from "../src/inventory-retry.ts";
 
 describe("isModeLag", () => {
   it("matches only 503 with exact JSON body { error: 'mode_lag' }", () => {
@@ -57,7 +62,7 @@ describe("retryModeLag", () => {
     const res = await retryModeLag(
       async (remainingMs) => {
         calls++;
-        seenRemaining.push(remainingMs);
+        seenRemaining.push(remainingMs?.());
         return MODE_LAG;
       },
       {
@@ -128,7 +133,7 @@ describe("retryModeLag", () => {
     const res = await retryModeLag(
       async (remainingMs) => {
         calls++;
-        seenRemaining.push(remainingMs);
+        seenRemaining.push(remainingMs?.());
         if (calls === 1) {
           clock = 26_000;
           return MODE_LAG;
@@ -159,7 +164,7 @@ describe("retryModeLag", () => {
           clock = 70_000;
           return MODE_LAG;
         }
-        clock += remainingMs ?? 0;
+        clock += remainingMs?.() ?? 0;
         throw new DOMException(
           "The operation was aborted due to timeout",
           "TimeoutError",
@@ -203,7 +208,7 @@ describe("retryModeLag", () => {
       const res = await retryModeLag(
         async (remainingMs) => {
           calls++;
-          seenRemaining.push(remainingMs);
+          seenRemaining.push(remainingMs?.());
           if (calls === 1) {
             clock = 70_000;
             return MODE_LAG;
@@ -222,6 +227,70 @@ describe("retryModeLag", () => {
       expect(calls, `finishAt=${finishAt}`).toBe(2);
       expect(seenRemaining, `finishAt=${finishAt}`).toEqual([undefined, 2_000]);
     }
+  });
+
+  it("skips sending the HTTP GET when delayed bearer refresh exhausts the 75s budget, and recalculates timeout when partially consumed", async () => {
+    expect(retryTimeoutMs(15_000, undefined)).toBe(15_000);
+    expect(() => retryTimeoutMs(15_000, () => 0)).toThrow(ModeLagDeadlineError);
+    expect(() => retryTimeoutMs(15_000, () => -1_000)).toThrow(
+      ModeLagDeadlineError,
+    );
+
+    // Exhausted budget: three 21s mode_lag replies at 0/24/48s; retry 4 enters at 72s,
+    // bearer refresh takes 4s -> now=76s -> retryTimeoutMs throws before any 4th GET is sent.
+    let clock = 0;
+    let bearerCalls = 0;
+    let getsSent = 0;
+    const exhausted = await retryModeLag(
+      async (remainingMs) => {
+        bearerCalls++;
+        if (bearerCalls === 4) clock += 4_000;
+        retryTimeoutMs(15_000, remainingMs);
+        getsSent++;
+        clock += 21_000;
+        return MODE_LAG;
+      },
+      {
+        now: () => clock,
+        wait: async (ms) => {
+          clock += ms;
+        },
+      },
+    );
+    expect(exhausted).toEqual(MODE_LAG);
+    expect(bearerCalls).toBe(4);
+    expect(getsSent).toBe(3);
+
+    // Partially consumed budget: retry 4 enters at 72s (3s left), bearer refresh takes 2s
+    // -> now=74s -> GET is sent with recalculated timeoutMs = 1_000 (not stale 3_000).
+    clock = 0;
+    bearerCalls = 0;
+    getsSent = 0;
+    const timeouts: number[] = [];
+    const partial = await retryModeLag(
+      async (remainingMs) => {
+        bearerCalls++;
+        if (bearerCalls === 4) clock += 2_000;
+        const timeoutMs = retryTimeoutMs(15_000, remainingMs);
+        timeouts.push(timeoutMs);
+        getsSent++;
+        if (getsSent <= 3) {
+          clock += 21_000;
+          return MODE_LAG;
+        }
+        clock += 500;
+        return OK;
+      },
+      {
+        now: () => clock,
+        wait: async (ms) => {
+          clock += ms;
+        },
+      },
+    );
+    expect(partial).toEqual(OK);
+    expect(getsSent).toBe(4);
+    expect(timeouts).toEqual([15_000, 15_000, 15_000, 1_000]);
   });
 
   it("never retries 500 internal, 503 schema_missing, 503 unavailable, non-JSON, or 404", async () => {

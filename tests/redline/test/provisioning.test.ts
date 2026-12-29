@@ -3092,4 +3092,92 @@ describe("P27 staging inventory 503 mode_lag retry", () => {
       timeoutSpy.mockRestore();
     }
   });
+
+  it("skips sending retry 4 on both P27 and Run.inventory('/installs') when delayed stgInventoryJwt refresh exhausts the 75s deadline, and recalculates timeout when partially consumed", async () => {
+    const baseStgJwt = fakeApi().io.stgInventoryJwt;
+    if (!baseStgJwt) throw new Error("expected stgInventoryJwt");
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const makeRun = (retry4TokenDelayMs: number) => {
+        const f = fakeApi();
+        let clock = 0;
+        let jwtCalls = 0;
+        let authedCalls = 0;
+        const run = new Run(CONFIG, {
+          ...f.io,
+          now: () => clock,
+          wait: async (ms) => {
+            clock += ms;
+          },
+          stgInventoryJwt: async () => {
+            jwtCalls++;
+            if (jwtCalls === 4) clock += retry4TokenDelayMs;
+            return baseStgJwt();
+          },
+          fetch: (async (u: string, init?: RequestInit) => {
+            const auth = new Headers(init?.headers).get("authorization");
+            if (
+              String(u) === `${CONFIG.inventory}/installs` &&
+              auth?.startsWith("Bearer ") &&
+              auth !== `Bearer ${await f.io.jwt()}`
+            ) {
+              authedCalls++;
+              if (authedCalls <= 3) {
+                clock += 21_000;
+                return Response.json({ error: "mode_lag" }, { status: 503 });
+              }
+              clock += 500;
+              return f.io.fetch(u, init);
+            }
+            return f.io.fetch(u, init);
+          }) as unknown as typeof fetch,
+        });
+        return {
+          run,
+          getJwtCalls: () => jwtCalls,
+          getAuthedCalls: () => authedCalls,
+        };
+      };
+
+      // Exhausted budget on P27: 3x 21s replies at 0/24/48s, retry 4 enters at 72s,
+      // token refresh takes 4s -> now=76s -> 0 4th GET sent, fails with 503 mode_lag.
+      const p27Exhausted = makeRun(4_000);
+      await expect(checkStagingInventory(p27Exhausted.run)).rejects.toThrow(
+        /P27 correct: want 200, got status 503/,
+      );
+      expect(p27Exhausted.getJwtCalls()).toBe(4);
+      expect(p27Exhausted.getAuthedCalls()).toBe(3);
+
+      // Exhausted budget on Run.inventory("/installs"): exact same timeline.
+      const invExhausted = makeRun(4_000);
+      await expect(invExhausted.run.inventory("/installs")).rejects.toThrow(
+        /inventory \/installs: status 503/,
+      );
+      expect(invExhausted.getJwtCalls()).toBe(4);
+      expect(invExhausted.getAuthedCalls()).toBe(3);
+
+      // Partial budget consumption (2s token refresh at 72s -> 74s -> 1s timeout, not stale 3s).
+      timeoutSpy.mockClear();
+      const p27Partial = makeRun(2_000);
+      await expect(
+        checkStagingInventory(p27Partial.run),
+      ).resolves.toBeUndefined();
+      expect(p27Partial.getAuthedCalls()).toBe(4);
+      expect(timeoutSpy.mock.calls.map((c) => c[0])).toEqual([
+        30_000, 27_000, 1_000,
+      ]);
+
+      timeoutSpy.mockClear();
+      const invPartial = makeRun(2_000);
+      await expect(
+        invPartial.run.inventory("/installs"),
+      ).resolves.toBeDefined();
+      expect(invPartial.getAuthedCalls()).toBe(4);
+      expect(timeoutSpy.mock.calls.map((c) => c[0])).toEqual([
+        30_000, 27_000, 1_000,
+      ]);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
 });
