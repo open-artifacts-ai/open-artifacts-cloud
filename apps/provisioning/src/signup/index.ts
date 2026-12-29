@@ -29,6 +29,14 @@ import { gateOf } from "./gate.js";
 import { CSS as CONTACT_CSS } from "./style.js";
 import { APP_CSS } from "./v10.js";
 
+export {
+  newPaidIntentId,
+  PAID_CHECKOUT_PATH,
+  PAID_INTENT_PATH_RE,
+  paidCheckoutRoute,
+  paidIntentStatusRoute,
+} from "./paid-routes.js";
+
 // The sign-up page's own responses on signup.<app>: the static document, its
 // two assets, the public config and the signed-in user's sign-up status. The
 // contract routes it also calls (R1 me, R18 slug check, R4 create) go through

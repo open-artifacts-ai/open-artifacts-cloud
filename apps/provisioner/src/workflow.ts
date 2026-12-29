@@ -154,6 +154,8 @@ export interface WorkflowEnv extends OpsEnv {
 /** The rechecked create job (2.5): what the later steps read. */
 export type CreateJob = {
   shared?: true;
+  /** True when backed by a verified paid_signup_intents row (skips soloStart). */
+  paidSignup?: true;
   registeredFixture?: { role: RetainedRole | null; generation: number };
   runFixture?: { role: RunWorkspaceRole; attempt: string };
   jobId: string;
@@ -254,17 +256,31 @@ export async function startShared(
     throw refused("invalid shared signup");
   if (signup.status === "ready") return;
   if (signup.source === "self-serve") {
-    const cap = dailyCap(env.SIGNUP_DAILY_CAP);
-    if (!signupsOpen(env) || cap === null) throw refused("signups closed");
-    const result = await admitSelfServe(
-      env.PLATFORM_DB,
-      jobId,
-      cap,
-      ctx.io.now(),
-    );
-    if (result === "waiting_cap") return;
-    if (result !== "queued" && result !== "running")
-      throw refused("signup not admitted");
+    const verifiedPaid =
+      signup.admitted_at !== null &&
+      (signup.status === "queued" || signup.status === "creating") &&
+      (await transient(
+        env.PLATFORM_DB.prepare(
+          `SELECT 1 AS x FROM paid_signup_intents
+           WHERE job_id = ?1 AND status = 'provisioning' AND billing_ref IS NOT NULL
+           LIMIT 1`,
+        )
+          .bind(jobId)
+          .first<{ x: number }>(),
+      )) !== null;
+    if (!verifiedPaid) {
+      const cap = dailyCap(env.SIGNUP_DAILY_CAP);
+      if (!signupsOpen(env) || cap === null) throw refused("signups closed");
+      const result = await admitSelfServe(
+        env.PLATFORM_DB,
+        jobId,
+        cap,
+        ctx.io.now(),
+      );
+      if (result === "waiting_cap") return;
+      if (result !== "queued" && result !== "running")
+        throw refused("signup not admitted");
+    }
   }
   const job = await recheck(ctx, jobId);
   if (!job.shared) throw refused("invalid shared signup");
@@ -287,7 +303,8 @@ async function completeShared(
   const owner = await ownerEmail(ctx, job.signupId);
   if (!owner) throw refused("missing signup");
   const host = await createShared(ctx, job, owner);
-  if (job.source === "self-serve") await soloStart(ctx, job, job.installId);
+  if (job.source === "self-serve" && !job.paidSignup)
+    await soloStart(ctx, job, job.installId);
   const ready = await done(ctx, job, job.installId);
   const welcome = notify(ctx, job, host, owner).catch(() =>
     console.warn("shared welcome failed"),
@@ -357,7 +374,7 @@ export async function runCreate(
     // writes jobs.step, which reachable moves on; owns attempt and
     // retry_at), reachable runs beside it (its error never replaces a final
     // solo_start failure), so fail stores what afterBoth throws.
-    const solo = job.source === "self-serve";
+    const solo = job.source === "self-serve" && !job.paidSignup;
     const health = await afterBoth(
       solo
         ? jobStep(
@@ -436,6 +453,7 @@ type SignupRow = {
   topology: "shared" | "dedicated";
   signup_id: string;
   source: "admin" | "self-serve";
+  owner_sub: string | null;
   slug: string;
   install_id: string | null;
   job_id: string;
@@ -450,7 +468,7 @@ type SignupRow = {
 const signupOf = (ctx: CreateCtx, signupId: string) =>
   transient(
     ctx.env.PLATFORM_DB.prepare(
-      "SELECT signup_id, source, slug, install_id, job_id, vars, version, test_hooks, send_welcome, status, admitted_at, topology FROM signups WHERE signup_id = ?",
+      "SELECT signup_id, source, owner_sub, slug, install_id, job_id, vars, version, test_hooks, send_welcome, status, admitted_at, topology FROM signups WHERE signup_id = ?",
     )
       .bind(signupId)
       .first<SignupRow>(),
@@ -525,9 +543,34 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
   checkOidcScope(job, env, { id: job.install_id, slug, testHooks });
   if (testHooks && s.send_welcome === 1)
     throw refused("a test-hooks install gets no welcome");
+  let paidSignup = false;
+  let selfServeTier = ctx.env.SELF_SERVE_TIER;
+  if (s.source === "self-serve" && s.owner_sub) {
+    const paidIntent = await transient(
+      ctx.env.PLATFORM_DB.prepare(
+        `SELECT intent_id, tier FROM paid_signup_intents
+         WHERE job_id = ?1
+           AND install_id = ?2
+           AND slug = ?3
+           AND owner_sub = ?4
+           AND status = 'provisioning'
+           AND billing_ref IS NOT NULL
+         LIMIT 1`,
+      )
+        .bind(jobId, job.install_id, slug, s.owner_sub)
+        .first<{ intent_id: string; tier: string }>(),
+    );
+    if (
+      paidIntent &&
+      (paidIntent.tier === "solo" || paidIntent.tier === "team")
+    ) {
+      paidSignup = true;
+      selfServeTier = paidIntent.tier === "team" ? "team" : "trial";
+    }
+  }
   const vars = strictVars(s.vars, {
     source: s.source,
-    selfServeTier: ctx.env.SELF_SERVE_TIER,
+    selfServeTier,
     testHooks,
     env,
   });
@@ -667,6 +710,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
     ...(registeredFixture ? { registeredFixture } : {}),
     ...(runFixture ? { runFixture } : {}),
     ...(s.topology === "shared" ? { shared: true } : {}),
+    ...(paidSignup ? { paidSignup: true } : {}),
     jobId,
     kind,
     signupId: s.signup_id,
@@ -1041,6 +1085,15 @@ async function done(
           `UPDATE signups SET status = 'ready', error = NULL, updated_at = ?3 WHERE signup_id = ?1 AND job_id = ?2 AND ${mine}`,
         )
         .bind(job.signupId, job.jobId, now),
+      ...(job.paidSignup
+        ? [
+            db
+              .prepare(
+                `UPDATE paid_signup_intents SET status = 'ready', updated_at = ?3 WHERE install_id = ?1 AND job_id = ?2 AND status = 'provisioning' AND ${mine}`,
+              )
+              .bind(installId, job.jobId, now),
+          ]
+        : []),
     ]),
   );
   return { ready: true };
