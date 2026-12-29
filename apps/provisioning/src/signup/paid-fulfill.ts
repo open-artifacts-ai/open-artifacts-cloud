@@ -2,8 +2,14 @@ import { bodyHash, type Tier } from "@oa/provisioning-contract";
 import { isWorkflowExists } from "@oa/provisioning-contract/workflow";
 import type { Env } from "../env.js";
 import { newInstallId, ulid } from "../ids.js";
+import {
+  configuredCanaryId,
+  guardCanaryNotSharedOrMigrating,
+  isCanarySharedOrMigrating,
+} from "../routes/canary-guard.js";
 import { insertSignupSecret, signupVars } from "../routes/create.js";
 import { releaseDeletedSignupSlug } from "../routes/reads.js";
+import { guard } from "../services/jobs.js";
 import {
   getPaidIntentForOwner,
   type PaidSignupBillingInterval,
@@ -195,7 +201,36 @@ export async function fulfillPaidSignupIntent(
     return { ...baseView(row, "paid"), installId: row.installId };
   }
 
-  // Step 2: Bind paid subscription in Billing (direct RPC invocation).
+  const shared =
+    (env.OA_ENV === "staging" || env.OA_ENV === "prod") &&
+    env.SHARED_NEW_SIGNUPS === "1";
+  const canaryId = configuredCanaryId(env);
+  const checkCanaryGuard = !shared && canaryId !== null;
+
+  // Step 2: Check if a prior attempt already materialized the job before
+  // evaluating topology admission for a brand-new job.
+  const preExistingJob = await env.PLATFORM_DB.prepare(
+    "SELECT id FROM jobs WHERE id = ?1 LIMIT 1",
+  )
+    .bind(row.jobId)
+    .first<{ id: string }>();
+
+  // Enforce #1118 topology & SHARED_ONLY rules before binding/materializing a
+  // new job: never fall back to dedicated hosting when SHARED_ONLY=1 or while
+  // the configured FLEET_CANARY is shared or migrating to shared. Keep the
+  // intent in 'paid' so subsequent polls or cron recover once restored.
+  if (!preExistingJob) {
+    if (!shared && env.SHARED_ONLY === "1") {
+      console.error("paid_signup_dedicated_disabled");
+      return { ...baseView(row, "paid"), installId: row.installId };
+    }
+    if (checkCanaryGuard && (await isCanarySharedOrMigrating(env, canaryId))) {
+      console.error("paid_signup_canary_topology_mismatch");
+      return { ...baseView(row, "paid"), installId: row.installId };
+    }
+  }
+
+  // Step 3: Bind paid subscription in Billing (direct RPC invocation).
   if (!env.BILLING || typeof env.BILLING.bindPaidSignupInstall !== "function") {
     return { ...baseView(row, "paid"), installId: row.installId };
   }
@@ -221,14 +256,59 @@ export async function fulfillPaidSignupIntent(
 
   if (bindRes?.ok !== true) {
     if (bindRes?.ok === false && bindRes.error === "subscription_inactive") {
-      await env.PLATFORM_DB.prepare(
-        `UPDATE paid_signup_intents
-         SET status = 'cancelled', updated_at = ?1
-         WHERE intent_id = ?2 AND status = 'paid'`,
-      )
-        .bind(now, row.intentId)
-        .run();
-      return baseView(row, "cancelled");
+      // Never cancel a paid order on an uncertain pre-bind Stripe read:
+      // only transition to a terminal unpaid status if Billing positively
+      // confirms `{ ok: true, terminal: true, status: "cancelled"|"expired"|"failed" }`.
+      let terminalStatus: "cancelled" | "expired" | "failed" | null = null;
+      if (typeof env.BILLING.getPaidSignupStatus === "function") {
+        try {
+          const st = await env.BILLING.getPaidSignupStatus(row.intentId, {
+            reconcile: true,
+          });
+          if (
+            st?.ok === true &&
+            st.terminal === true &&
+            isTerminalUnpaidStatus(st.status)
+          ) {
+            terminalStatus = st.status;
+          }
+        } catch {
+          // Fail closed: keep 'paid' with durable (install_id, job_id) intact.
+        }
+      }
+      if (terminalStatus) {
+        const updated = await env.PLATFORM_DB.prepare(
+          `UPDATE paid_signup_intents
+           SET status = ?1, updated_at = ?2
+           WHERE intent_id = ?3
+             AND status = 'paid'
+             AND install_id = ?4
+             AND job_id = ?5`,
+        )
+          .bind(terminalStatus, now, row.intentId, row.installId, row.jobId)
+          .run();
+        if ((updated.meta.changes ?? 0) > 0) {
+          return baseView(row, terminalStatus);
+        }
+        const latest = await getPaidIntentForOwner(
+          env,
+          row.intentId,
+          row.ownerSub,
+        );
+        if (latest?.status === "ready") {
+          return {
+            ...baseView(latest, "ready"),
+            installId: latest.installId,
+            host: `${latest.slug}.${env.APP_DOMAIN}`,
+          };
+        }
+        if (latest?.status === "provisioning") {
+          return readProvisioningStatusView(env, latest, now);
+        }
+        return baseView(latest ?? row, latest?.status ?? terminalStatus);
+      }
+      console.error("paid_signup_bind_subscription_inactive_unconfirmed");
+      return { ...baseView(row, "paid"), installId: row.installId };
     }
     console.error("paid_signup_bind_refused", {
       error: bindRes?.ok === false ? bindRes.error : "malformed",
@@ -236,12 +316,12 @@ export async function fulfillPaidSignupIntent(
     return { ...baseView(row, "paid"), installId: row.installId };
   }
 
-  // Step 3: Crash-retry check — did a prior attempt already materialize the job?
-  const existingJob = await env.PLATFORM_DB.prepare(
-    "SELECT id FROM jobs WHERE id = ?1 LIMIT 1",
-  )
-    .bind(row.jobId)
-    .first<{ id: string }>();
+  // Step 4: Crash-retry check — did a prior attempt already materialize the job?
+  const existingJob =
+    preExistingJob ??
+    (await env.PLATFORM_DB.prepare("SELECT id FROM jobs WHERE id = ?1 LIMIT 1")
+      .bind(row.jobId)
+      .first<{ id: string }>());
   if (existingJob) {
     const promoted = await env.PLATFORM_DB.prepare(
       `UPDATE paid_signup_intents
@@ -264,9 +344,18 @@ export async function fulfillPaidSignupIntent(
     return readProvisioningStatusView(env, latest ?? row, now);
   }
 
-  const shared =
+  // Re-evaluate topology admission right before commit in case env changed
+  // while bindPaidSignupInstall was in flight.
+  const sharedAtCommit =
     (env.OA_ENV === "staging" || env.OA_ENV === "prod") &&
     env.SHARED_NEW_SIGNUPS === "1";
+  if (!sharedAtCommit && env.SHARED_ONLY === "1") {
+    console.error("paid_signup_dedicated_disabled");
+    return { ...baseView(row, "paid"), installId: row.installId };
+  }
+  const canaryIdAtCommit = configuredCanaryId(env);
+  const checkCanaryAtCommit = !sharedAtCommit && canaryIdAtCommit !== null;
+
   // Platform TierSchema / install_lifecycle.tier supports 'trial' | 'team' | 'business'.
   // Paid Solo workspaces provision with Tier='trial' while Billing holds the bound
   // active 'solo' subscription (and provisioner skips soloStart for paidSignup).
@@ -287,6 +376,25 @@ export async function fulfillPaidSignupIntent(
   const db = env.PLATFORM_DB;
   try {
     await db.batch([
+      // Atomic fence: abort the entire fulfillment batch if a racing
+      // cancellation or assignment change already mutated paid_signup_intents.
+      guard(
+        env,
+        `SELECT 1 FROM paid_signup_intents
+         WHERE intent_id = ?1
+           AND status = 'paid'
+           AND install_id = ?2
+           AND job_id = ?3
+           AND slug = ?4
+           AND billing_ref IS NOT NULL`,
+        row.intentId,
+        row.installId,
+        row.jobId,
+        row.slug,
+      ),
+      ...(checkCanaryAtCommit
+        ? [guardCanaryNotSharedOrMigrating(env, canaryIdAtCommit)]
+        : []),
       releaseDeletedSignupSlug(env, row.slug, now),
       db
         .prepare(
@@ -327,7 +435,7 @@ export async function fulfillPaidSignupIntent(
           row.slug,
           signupVars(auth, provisionedTier, false),
           now,
-          shared ? "shared" : "dedicated",
+          sharedAtCommit ? "shared" : "dedicated",
         ),
       insertSignupSecret(db, row.jobId, row.checkoutEmail),
       db
@@ -351,12 +459,12 @@ export async function fulfillPaidSignupIntent(
         .prepare("SELECT id FROM jobs WHERE id = ?1 LIMIT 1")
         .bind(row.jobId)
         .first<{ id: string }>();
+      const latest = await getPaidIntentForOwner(
+        env,
+        row.intentId,
+        row.ownerSub,
+      );
       if (winnerJob) {
-        const latest = await getPaidIntentForOwner(
-          env,
-          row.intentId,
-          row.ownerSub,
-        );
         if (latest?.status === "ready") {
           return {
             ...baseView(latest, "ready"),
@@ -365,6 +473,19 @@ export async function fulfillPaidSignupIntent(
           };
         }
         return readProvisioningStatusView(env, latest ?? row, now);
+      }
+      if (latest?.status === "ready") {
+        return {
+          ...baseView(latest, "ready"),
+          installId: latest.installId,
+          host: `${latest.slug}.${env.APP_DOMAIN}`,
+        };
+      }
+      if (latest?.status === "provisioning") {
+        return readProvisioningStatusView(env, latest, now);
+      }
+      if (latest && latest.status !== "paid") {
+        return baseView(latest, latest.status);
       }
       console.error("paid_signup_materialize_conflict");
       return { ...baseView(row, "paid"), installId: row.installId };

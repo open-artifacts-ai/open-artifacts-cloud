@@ -12,7 +12,10 @@ import {
 import { limitRoute } from "../limits.js";
 import { isRefusal } from "../principal.js";
 import { refuse } from "../refuse.js";
-import { checkInviteClaimable } from "../routes/referrals.js";
+import {
+  configuredCanaryId,
+  isCanarySharedOrMigrating,
+} from "../routes/canary-guard.js";
 import { chargeSelfServeCreate } from "../services/counters.js";
 import { admission } from "./gate.js";
 import {
@@ -22,9 +25,11 @@ import {
 } from "./paid-fulfill.js";
 import {
   attachCheckoutRef,
+  findResumablePaidIntent,
   getPaidIntentForOwner,
   MAX_TEAM_SEATS,
   type PaidSignupBillingInterval,
+  type PaidSignupIntent,
   type PaidSignupTier,
   releasePaidSlugHold,
   reservePaidSlugHold,
@@ -192,26 +197,13 @@ export async function paidCheckoutRoute(
     throw new ApiError("signups_closed");
   }
   if (admitted === "not_invited") {
-    const inviteCode =
-      env.REFERRAL_INVITES === "1"
-        ? (req.headers.get("x-oa-invite-code") ?? "").trim()
-        : "";
-    let invited = false;
-    if (inviteCode && p.sub && p.email) {
-      const check = await checkInviteClaimable(env.PLATFORM_DB, {
-        code: inviteCode,
-        inviteeSub: p.sub,
-        inviteeEmail: p.email,
-      });
-      invited = check.ok;
-    }
-    if (!invited) {
-      throw new ApiError(
-        "forbidden",
-        "Open Artifacts is in private beta. Join the waitlist.",
-        { reason: "not_invited" },
-      );
-    }
+    // Referrals are exclusively claimed and consumed once on a user's first
+    // free workspace in create.ts; paid checkout requires ordinary admission.
+    throw new ApiError(
+      "forbidden",
+      "Open Artifacts is in private beta. Join the waitlist.",
+      { reason: "not_invited" },
+    );
   }
 
   const rl = await limitRoute(env, "write", p, "signup_paid_checkout");
@@ -257,6 +249,24 @@ export async function paidCheckoutRoute(
     throw new ApiError("slug_reserved");
   }
 
+  // Enforce #1118 topology & SHARED_ONLY / canary admission checks before
+  // reserving a slug hold or opening a Stripe Checkout session (matching create.ts).
+  const shared =
+    (env.OA_ENV === "staging" || env.OA_ENV === "prod") &&
+    env.SHARED_NEW_SIGNUPS === "1";
+  if (!shared && env.SHARED_ONLY === "1") {
+    throw new ApiError("invalid_state", "Dedicated hosting is disabled");
+  }
+  const canaryId = configuredCanaryId(env);
+  if (
+    !shared &&
+    canaryId !== null &&
+    (await isCanarySharedOrMigrating(env, canaryId))
+  ) {
+    // Never leak internal canary/env details to external self-serve users.
+    throw new ApiError("unavailable");
+  }
+
   if (
     !env.BILLING ||
     typeof env.BILLING.createPaidSignupCheckout !== "function"
@@ -264,7 +274,8 @@ export async function paidCheckoutRoute(
     throw new ApiError("unavailable");
   }
 
-  const intentId = newPaidIntentId();
+  let intentId = newPaidIntentId();
+  let resumedIntent: PaidSignupIntent | null = null;
   const reserved = await reservePaidSlugHold(
     env,
     {
@@ -284,9 +295,30 @@ export async function paidCheckoutRoute(
       throw new ApiError("slug_taken", "slug_cooling");
     }
     if (reserved.reason === "slug_taken") {
-      throw new ApiError("slug_taken");
+      // Self-healing owner retry: if the same owner already holds an active
+      // pending_checkout or checkout_open intent for the exact same parameters
+      // (e.g. after a lost createPaidSignupCheckout RPC reply), resume that
+      // exact intentId via Billing's idempotent checkout RPC.
+      const existing = await findResumablePaidIntent(
+        env,
+        {
+          ownerSub: p.sub,
+          checkoutEmail: p.email,
+          slug: body.slug,
+          tier: body.tier,
+          billingInterval: body.interval,
+          seatCount: body.seatCount,
+        },
+        now,
+      );
+      if (!existing) {
+        throw new ApiError("slug_taken");
+      }
+      intentId = existing.intentId;
+      resumedIntent = existing;
+    } else {
+      throw new ApiError("invalid_input");
     }
-    throw new ApiError("invalid_input");
   }
 
   const successUrl = `https://signup.${env.APP_DOMAIN}/?paid_intent=${intentId}`;
@@ -311,19 +343,33 @@ export async function paidCheckoutRoute(
   }
 
   if (checkoutRes && checkoutRes.ok === true) {
-    const attached = await attachCheckoutRef(
-      env,
-      intentId,
-      p.sub,
-      checkoutRes.billingRef,
-      checkoutRes.expiresAt,
-      Date.now(),
-    );
-    if (!attached.ok) {
-      console.error("paid_signup_attach_ref_failed", {
-        reason: attached.reason,
-      });
-      throw new ApiError("unavailable");
+    const returnedRef = checkoutRes.billingRef.trim();
+    if (resumedIntent?.billingRef !== null && resumedIntent !== null) {
+      if (resumedIntent.billingRef !== returnedRef) {
+        console.error("paid_signup_resume_ref_mismatch");
+        throw new ApiError("unavailable");
+      }
+    } else {
+      const attached = await attachCheckoutRef(
+        env,
+        intentId,
+        p.sub,
+        returnedRef,
+        checkoutRes.expiresAt,
+        Date.now(),
+      );
+      if (!attached.ok) {
+        const latest = await getPaidIntentForOwner(env, intentId, p.sub);
+        if (
+          latest?.status !== "checkout_open" ||
+          latest.billingRef !== returnedRef
+        ) {
+          console.error("paid_signup_attach_ref_failed", {
+            reason: attached.reason,
+          });
+          throw new ApiError("unavailable");
+        }
+      }
     }
     return jsonNoStore(
       {
@@ -340,8 +386,15 @@ export async function paidCheckoutRoute(
   }
 
   if (checkoutRes?.ok === false && checkoutRes.error === "bad_request") {
-    await releasePaidSlugHold(env, intentId, p.sub, "failed", Date.now());
+    if (!resumedIntent || resumedIntent.status === "pending_checkout") {
+      await releasePaidSlugHold(env, intentId, p.sub, "failed", Date.now());
+    }
     throw new ApiError("invalid_input");
+  }
+
+  if (checkoutRes?.ok === false && checkoutRes.error === "expired") {
+    await releasePaidSlugHold(env, intentId, p.sub, "expired", Date.now());
+    throw new ApiError("unavailable");
   }
 
   await maybeReleaseUncreatedHold(env, intentId, p.sub, Date.now());

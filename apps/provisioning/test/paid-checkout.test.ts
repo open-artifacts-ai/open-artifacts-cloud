@@ -15,6 +15,7 @@ import type {
 } from "../src/env.js";
 import worker from "../src/index.js";
 import { SLUG_UNMAP_SETTLE_MS } from "../src/routes/reads.js";
+import { checkInviteClaimable } from "../src/routes/referrals.js";
 import {
   fulfillPaidSignupIntent,
   reconcilePaidSignups,
@@ -27,12 +28,15 @@ import {
   reservePaidSlugHold,
 } from "../src/signup/paid-intents.js";
 import { PAID_CHECKOUT_PATH } from "../src/signup/paid-routes.js";
+import { requestId, seedAdmin } from "./admin.js";
+import { call } from "./call.js";
 import { platformDb } from "./db.js";
 import {
   APP,
   ctx,
   db,
   fakeEnv,
+  insert,
   resetDb,
   SIGNUP,
   seedInstall,
@@ -1053,20 +1057,37 @@ describe("GET /api/v1/signup/paid-intent/:intentId & crash-safe fulfillment", ()
     ).toBe("ready");
   });
 
-  it("cancels intent with zero installs/jobs when bindPaidSignupInstall reports subscription_inactive", async () => {
+  it("cancels intent with zero installs/jobs ONLY when bindPaidSignupInstall reports subscription_inactive AND Billing confirms terminal status", async () => {
+    let statusChecks = 0;
     const e = makePaidEnv({
       BILLING: makeBilling({
-        getPaidSignupStatus: async () => ({
-          ok: true,
-          status: "paid",
-          terminal: false,
-          tier: "solo",
-          interval: "month",
-          seatCount: 1,
-          installId: null,
-          cardFingerprintHash: null,
-          paidAt: Date.now(),
-        }),
+        getPaidSignupStatus: async () => {
+          statusChecks++;
+          if (statusChecks === 1) {
+            return {
+              ok: true,
+              status: "paid",
+              terminal: false,
+              tier: "solo",
+              interval: "month",
+              seatCount: 1,
+              installId: null,
+              cardFingerprintHash: null,
+              paidAt: Date.now(),
+            };
+          }
+          return {
+            ok: true,
+            status: "cancelled",
+            terminal: true,
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+            installId: null,
+            cardFingerprintHash: null,
+            paidAt: null,
+          };
+        },
         bindPaidSignupInstall: async () => ({
           ok: false,
           error: "subscription_inactive",
@@ -1097,6 +1118,7 @@ describe("GET /api/v1/signup/paid-intent/:intentId & crash-safe fulfillment", ()
       interval: "month",
       seatCount: 1,
     });
+    expect(statusChecks).toBe(2);
     expect(
       (await getPaidIntentForOwner(e.env, intentId, "u-inactive"))?.status,
     ).toBe("cancelled");
@@ -1113,6 +1135,200 @@ describe("GET /api/v1/signup/paid-intent/:intentId & crash-safe fulfillment", ()
     expect(jobsCount?.n).toBe(0);
     expect(signupsCount?.n).toBe(0);
     expect(lifecycleCount?.n).toBe(0);
+    expect(e.provisionInstall.created).toHaveLength(0);
+  });
+
+  it("Finding #1: preserves paid status & exclusive slug hold when bindPaidSignupInstall returns subscription_inactive on uncertain Stripe read, then recovers via poll or cron", async () => {
+    for (const recoveryMode of ["poll", "cron"] as const) {
+      await resetDb();
+      let stripeRecovered = false;
+      const e = makePaidEnv({
+        BILLING: makeBilling({
+          getPaidSignupStatus: async () => ({
+            ok: true,
+            status: "paid",
+            terminal: false,
+            tier: "solo",
+            interval: "month",
+            seatCount: 1,
+            installId: null,
+            cardFingerprintHash: "fp_uncertain",
+            paidAt: Date.now(),
+          }),
+          bindPaidSignupInstall: async () => {
+            if (!stripeRecovered) {
+              return { ok: false, error: "subscription_inactive" };
+            }
+            return { ok: true, tier: "solo", status: "active" };
+          },
+        }),
+      });
+      const ownerAuth = await mintSignupAuth(e.env, {
+        sub: `u-uncertain-${recoveryMode}`,
+        email: `owner-${recoveryMode}@acme.test`,
+      });
+      const rivalAuth = await mintSignupAuth(e.env, {
+        sub: `u-rival-${recoveryMode}`,
+        email: `rival-${recoveryMode}@acme.test`,
+      });
+
+      const slug = `uncertain-${recoveryMode}-ws`;
+      const created = await postCheckout(
+        e.env,
+        {
+          slug,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+          turnstile: "tok",
+        },
+        ownerAuth,
+        { ip: "192.0.2.101" },
+      );
+      expect(created.status).toBe(201);
+      const { intentId } = (await created.json()) as { intentId: string };
+
+      // First poll hits subscription_inactive while Billing still reports paid (terminal: false)
+      const firstPoll = await getIntent(e.env, intentId, ownerAuth);
+      expect(firstPoll.status).toBe(200);
+      const firstBody = (await firstPoll.json()) as {
+        status: string;
+        installId: string;
+      };
+      expect(firstBody.status).toBe("paid");
+      expect(firstBody.installId).toMatch(/^i[a-z0-9]{11}$/);
+
+      const afterFirst = await getPaidIntentForOwner(
+        e.env,
+        intentId,
+        `u-uncertain-${recoveryMode}`,
+      );
+      expect(afterFirst).toMatchObject({
+        status: "paid",
+        installId: firstBody.installId,
+      });
+      expect(afterFirst?.jobId).toBeTruthy();
+
+      // Slug MUST stay held: another owner attempting checkout gets 409 slug_taken
+      const rivalRes = await postCheckout(
+        e.env,
+        {
+          slug,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+          turnstile: "tok",
+        },
+        rivalAuth,
+        { ip: "192.0.2.102" },
+      );
+      expect(rivalRes.status).toBe(409);
+      expect((await rivalRes.json()) as unknown).toMatchObject({
+        error: { code: "slug_taken" },
+      });
+
+      // Now Stripe recovers -> poll OR cron fulfills cleanly with exact same installId
+      stripeRecovered = true;
+      if (recoveryMode === "poll") {
+        const secondPoll = await getIntent(e.env, intentId, ownerAuth);
+        expect(secondPoll.status).toBe(200);
+        expect((await secondPoll.json()) as unknown).toMatchObject({
+          intentId,
+          status: "provisioning",
+          installId: firstBody.installId,
+        });
+      } else {
+        const rec = await reconcilePaidSignups(e.env, Date.now() + 60_000);
+        expect(rec).toEqual({ fulfilled: 1, ready: 0 });
+      }
+      expect(
+        await getPaidIntentForOwner(
+          e.env,
+          intentId,
+          `u-uncertain-${recoveryMode}`,
+        ),
+      ).toMatchObject({
+        status: "provisioning",
+        installId: firstBody.installId,
+      });
+      expect(e.provisionInstall.created).toHaveLength(1);
+    }
+  });
+
+  it("Finding #1: atomic fulfillment batch guard aborts when a delayed bind races with a confirmed cancellation", async () => {
+    let targetIntentId = "";
+    const e = makePaidEnv({
+      BILLING: makeBilling({
+        getPaidSignupStatus: async () => ({
+          ok: true,
+          status: "paid",
+          terminal: false,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+          installId: null,
+          cardFingerprintHash: null,
+          paidAt: Date.now(),
+        }),
+        bindPaidSignupInstall: async () => {
+          // Simulate a concurrent cancellation winning while this delayed bind RPC is in flight
+          await db
+            .prepare(
+              `UPDATE paid_signup_intents
+               SET status = 'cancelled', updated_at = updated_at + 1
+               WHERE intent_id = ?1 AND status = 'paid'`,
+            )
+            .bind(targetIntentId)
+            .run();
+          return { ok: true, tier: "solo", status: "active" };
+        },
+      }),
+    });
+    const auth = await mintSignupAuth(e.env, { sub: "u-bind-race" });
+    const created = await postCheckout(
+      e.env,
+      {
+        slug: "bind-race-ws",
+        tier: "solo",
+        interval: "month",
+        seatCount: 1,
+        turnstile: "tok",
+      },
+      auth,
+    );
+    const { intentId } = (await created.json()) as { intentId: string };
+    targetIntentId = intentId;
+
+    const res = await getIntent(e.env, intentId, auth);
+    expect(res.status).toBe(200);
+    expect((await res.json()) as unknown).toMatchObject({
+      intentId,
+      status: "cancelled",
+      slug: "bind-race-ws",
+    });
+
+    // Atomic batch aborted completely: 0 jobs, 0 signups, 0 install_lifecycle, 0 workflows
+    expect(
+      (
+        await db
+          .prepare("SELECT COUNT(*) AS n FROM jobs")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+    expect(
+      (
+        await db
+          .prepare("SELECT COUNT(*) AS n FROM signups")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+    expect(
+      (
+        await db
+          .prepare("SELECT COUNT(*) AS n FROM install_lifecycle")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
     expect(e.provisionInstall.created).toHaveLength(0);
   });
 
@@ -1510,5 +1726,685 @@ describe("scheduled background reconciliation (reconcilePaidSignups)", () => {
     expect(serialized).not.toContain("stuck-paid-secret@acme.test");
     expect(serialized).not.toContain("ready-secret@acme.test");
     expect(serialized).not.toContain("bref_");
+  });
+});
+
+describe("Audit round 2 fixes: #1118 topology, Admin R12 recovery, referral removal, and lost-reply retry", () => {
+  it("Finding #2: refuses paid-checkout before Stripe when SHARED_ONLY=1 or FLEET_CANARY is shared/migrating without SHARED_NEW_SIGNUPS=1", async () => {
+    const createCalls = vi.fn(
+      async (input: BillingCreatePaidSignupCheckoutInput) => ({
+        ok: true as const,
+        billingRef: `bref_${input.intentId}`,
+        checkoutUrl: `https://checkout.stripe.com/c/pay/cs_${input.intentId}`,
+        expiresAt: Date.now() + 31 * 60_000,
+      }),
+    );
+
+    // 1. SHARED_ONLY=1 with SHARED_NEW_SIGNUPS unset -> refused before hold/Stripe
+    const eSharedOnly = makePaidEnv({
+      SHARED_ONLY: "1",
+      SHARED_NEW_SIGNUPS: undefined,
+      BILLING: makeBilling({ createPaidSignupCheckout: createCalls }),
+    });
+    const auth1 = await mintSignupAuth(eSharedOnly.env, { sub: "u-topo-1" });
+    const r1 = await postCheckout(
+      eSharedOnly.env,
+      {
+        slug: "shared-only-blocked",
+        tier: "solo",
+        interval: "month",
+        seatCount: 1,
+        turnstile: "tok",
+      },
+      auth1,
+      { ip: "192.0.2.120" },
+    );
+    expect(r1.status).toBe(409);
+    expect((await r1.json()) as unknown).toMatchObject({
+      error: {
+        code: "invalid_state",
+        message: "Dedicated hosting is disabled",
+      },
+    });
+    expect(createCalls).not.toHaveBeenCalled();
+    expect(
+      await hasActivePaidSlugHold(eSharedOnly.env, "shared-only-blocked"),
+    ).toBe(false);
+
+    // 2. Shared FLEET_CANARY with SHARED_NEW_SIGNUPS unset -> 503 unavailable (no internal leak)
+    const canary = await seedInstall({
+      id: "i00000canary",
+      slug: "fleet-canary",
+    });
+    await db
+      .prepare("UPDATE installs SET topology = 'shared' WHERE id = ?1")
+      .bind(canary.id)
+      .run();
+    const eCanary = makePaidEnv({
+      FLEET_CANARY: canary.id,
+      SHARED_NEW_SIGNUPS: undefined,
+      BILLING: makeBilling({ createPaidSignupCheckout: createCalls }),
+    });
+    const auth2 = await mintSignupAuth(eCanary.env, { sub: "u-topo-2" });
+    const r2 = await postCheckout(
+      eCanary.env,
+      {
+        slug: "canary-shared-blocked",
+        tier: "solo",
+        interval: "month",
+        seatCount: 1,
+        turnstile: "tok",
+      },
+      auth2,
+      { ip: "192.0.2.121" },
+    );
+    expect(r2.status).toBe(503);
+    const r2Text = await r2.text();
+    expect(JSON.parse(r2Text) as unknown).toMatchObject({
+      error: { code: "unavailable" },
+    });
+    expect(r2Text).not.toContain(canary.id);
+    expect(createCalls).not.toHaveBeenCalled();
+    expect(
+      await hasActivePaidSlugHold(eCanary.env, "canary-shared-blocked"),
+    ).toBe(false);
+  });
+
+  it("Finding #2: never falls back to dedicated at fulfillment when SHARED_NEW_SIGNUPS flips off under SHARED_ONLY=1 or shared/migrating canary, and recovers when restored", async () => {
+    const canary = await seedInstall({
+      id: "i00000canar2",
+      slug: "fleet-canary-2",
+    });
+    await db
+      .prepare("UPDATE installs SET topology = 'shared' WHERE id = ?1")
+      .bind(canary.id)
+      .run();
+
+    // Audit's exact repro: checkout starts with SHARED_NEW_SIGNUPS="1" + SHARED_ONLY="1" + shared canary
+    const e = makePaidEnv({
+      SHARED_NEW_SIGNUPS: "1",
+      SHARED_ONLY: "1",
+      FLEET_CANARY: canary.id,
+      BILLING: makeBilling({
+        getPaidSignupStatus: async () => ({
+          ok: true,
+          status: "paid",
+          terminal: false,
+          tier: "team",
+          interval: "month",
+          seatCount: 2,
+          installId: null,
+          cardFingerprintHash: "fp_topo",
+          paidAt: Date.now(),
+        }),
+      }),
+    });
+    const auth = await mintSignupAuth(e.env, { sub: "u-topo-repro" });
+    const created = await postCheckout(
+      e.env,
+      {
+        slug: "topo-repro-ws",
+        tier: "team",
+        interval: "month",
+        seatCount: 2,
+        turnstile: "tok",
+      },
+      auth,
+      { ip: "192.0.2.122" },
+    );
+    expect(created.status).toBe(201);
+    const { intentId } = (await created.json()) as { intentId: string };
+
+    // Flip SHARED_NEW_SIGNUPS off before fulfillment!
+    e.env.SHARED_NEW_SIGNUPS = undefined;
+
+    const blockedPoll = await getIntent(e.env, intentId, auth);
+    expect(blockedPoll.status).toBe(200);
+    const blockedBody = (await blockedPoll.json()) as {
+      status: string;
+      installId: string;
+    };
+    expect(blockedBody.status).toBe("paid");
+    expect(
+      (
+        await db
+          .prepare("SELECT COUNT(*) AS n FROM jobs")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+    expect(
+      (
+        await db
+          .prepare("SELECT COUNT(*) AS n FROM signups")
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+    expect(e.provisionInstall.created).toHaveLength(0);
+
+    // Restore SHARED_NEW_SIGNUPS="1" -> next poll fulfills cleanly as 'shared'!
+    e.env.SHARED_NEW_SIGNUPS = "1";
+    const recoveredPoll = await getIntent(e.env, intentId, auth);
+    expect(recoveredPoll.status).toBe(200);
+    expect((await recoveredPoll.json()) as unknown).toMatchObject({
+      intentId,
+      status: "provisioning",
+      installId: blockedBody.installId,
+    });
+    const sRow = await db
+      .prepare("SELECT topology FROM signups WHERE slug = 'topo-repro-ws'")
+      .first<{ topology: string }>();
+    expect(sRow?.topology).toBe("shared");
+    expect(e.provisionInstall.created).toHaveLength(1);
+  });
+
+  it("Finding #2: atomic canary batch guard aborts dedicated fulfillment if canary starts migrating mid-bind, keeping intent recoverable", async () => {
+    const dedicatedCanary = await seedInstall({
+      id: "i00000canar3",
+      slug: "fleet-canary-3",
+    });
+    let migrateInserted = false;
+    const e = makePaidEnv({
+      FLEET_CANARY: dedicatedCanary.id,
+      SHARED_NEW_SIGNUPS: undefined,
+      BILLING: makeBilling({
+        getPaidSignupStatus: async () => ({
+          ok: true,
+          status: "paid",
+          terminal: false,
+          tier: "solo",
+          interval: "month",
+          seatCount: 1,
+          installId: null,
+          cardFingerprintHash: null,
+          paidAt: Date.now(),
+        }),
+        bindPaidSignupInstall: async () => {
+          if (!migrateInserted) {
+            migrateInserted = true;
+            // Racing migrate_to_shared starts while bindPaidSignupInstall is in flight
+            await insert("jobs", {
+              id: "job_migrate_canary_race",
+              kind: "update",
+              workflow: "manage_install",
+              install_id: dedicatedCanary.id,
+              actor_kind: "admin",
+              actor_key: "admin:op@example.com",
+              actor_label: "admin",
+              request_id: "req-migrate-race",
+              body_hash: "h-mig",
+              args: JSON.stringify({ action: "migrate_to_shared" }),
+              status: "running",
+              created_at: Date.now(),
+              updated_at: Date.now(),
+            });
+          }
+          return { ok: true, tier: "solo", status: "active" };
+        },
+      }),
+    });
+    const auth = await mintSignupAuth(e.env, { sub: "u-mig-race" });
+    const created = await postCheckout(
+      e.env,
+      {
+        slug: "mig-race-ws",
+        tier: "solo",
+        interval: "month",
+        seatCount: 1,
+        turnstile: "tok",
+      },
+      auth,
+      { ip: "192.0.2.123" },
+    );
+    expect(created.status).toBe(201);
+    const { intentId } = (await created.json()) as { intentId: string };
+
+    // Poll passes pre-check, enters bindPaidSignupInstall, then atomic batch guard aborts!
+    const aborted = await getIntent(e.env, intentId, auth);
+    expect(aborted.status).toBe(200);
+    expect((await aborted.json()) as unknown).toMatchObject({
+      intentId,
+      status: "paid",
+    });
+    expect(
+      (
+        await db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM signups WHERE slug = 'mig-race-ws'",
+          )
+          .first<{ n: number }>()
+      )?.n,
+    ).toBe(0);
+    expect(e.provisionInstall.created).toHaveLength(0);
+
+    // Once SHARED_NEW_SIGNUPS="1" is enabled, cron fulfills the exact same paid order as shared
+    e.env.SHARED_NEW_SIGNUPS = "1";
+    const rec = await reconcilePaidSignups(e.env, Date.now() + 60_000);
+    expect(rec).toEqual({ fulfilled: 1, ready: 0 });
+    expect(
+      (
+        await db
+          .prepare("SELECT topology FROM signups WHERE slug = 'mig-race-ws'")
+          .first<{ topology: string }>()
+      )?.topology,
+    ).toBe("shared");
+    expect(e.provisionInstall.created).toHaveLength(1);
+  });
+
+  it("Finding #3: Admin R12 recovers failed paid Solo and Team signups without touching signup_accounts while still blocking unrelated R12 on the same slug", async () => {
+    for (const tier of ["solo", "team"] as const) {
+      await resetDb();
+      const e = makePaidEnv({
+        BILLING: makeBilling({
+          getPaidSignupStatus: async () => ({
+            ok: true,
+            status: "paid",
+            terminal: false,
+            tier,
+            interval: "month",
+            seatCount: tier === "team" ? 3 : 1,
+            installId: null,
+            cardFingerprintHash: null,
+            paidAt: Date.now(),
+          }),
+          bindPaidSignupInstall: async () => ({
+            ok: true,
+            tier,
+            status: "active",
+          }),
+        }),
+      });
+      const ownerSub = `u-r12-paid-${tier}`;
+      // Seed an EXISTING live free-trial claim in signup_accounts for this owner
+      // so we prove R12 skips claimedByOther AND never overwrites/touches signup_accounts!
+      await insert("signup_accounts", {
+        owner_sub: ownerSub,
+        signup_id: "existing-free-trial-signup",
+        created_at: 100,
+        freed_at: null,
+      });
+
+      const auth = await mintSignupAuth(e.env, {
+        sub: ownerSub,
+        email: `paid-${tier}@acme.test`,
+      });
+      const slug = `paid-r12-${tier}`;
+      const created = await postCheckout(
+        e.env,
+        {
+          slug,
+          tier,
+          interval: "month",
+          seatCount: tier === "team" ? 3 : 1,
+          turnstile: "tok",
+        },
+        auth,
+        { ip: "192.0.2.130" },
+      );
+      expect(created.status).toBe(201);
+      const { intentId } = (await created.json()) as { intentId: string };
+
+      const provRes = await getIntent(e.env, intentId, auth);
+      expect(provRes.status).toBe(200);
+      const { installId } = (await provRes.json()) as { installId: string };
+      const intentRow = await getPaidIntentForOwner(e.env, intentId, ownerSub);
+      expect(intentRow?.jobId).toBeTruthy();
+
+      // Simulate initial create failing
+      await db
+        .prepare(
+          "UPDATE jobs SET status = 'failed', error_code = 'cf_error' WHERE id = ?1",
+        )
+        .bind(intentRow?.jobId)
+        .run();
+      await db
+        .prepare(
+          "UPDATE signups SET status = 'failed', error = 'cf_error' WHERE signup_id = ?1",
+        )
+        .bind(intentRow?.jobId)
+        .run();
+
+      // Polling reports 'failed' while slug remains exclusively held
+      const failedPoll = await getIntent(e.env, intentId, auth);
+      expect((await failedPoll.json()) as unknown).toMatchObject({
+        intentId,
+        status: "failed",
+        installId,
+      });
+      expect(await hasActivePaidSlugHold(e.env, slug)).toBe(true);
+
+      // An unrelated user's failed signup on the SAME slug still gets 409 slug_taken on R12!
+      const unrelatedId = "i99999unrel1";
+      const unrelatedJob = "job_unrelated_r12";
+      await insert("install_lifecycle", {
+        install_id: unrelatedId,
+        source: "self-serve",
+        owner_sub: "u-unrelated",
+        tier: "trial",
+        created_at: 1,
+        updated_at: 1,
+      });
+      await insert("jobs", {
+        id: unrelatedJob,
+        kind: "create",
+        workflow: "provision_install",
+        install_id: unrelatedId,
+        signup_id: unrelatedJob,
+        actor_kind: "user",
+        actor_key: "user:u-unrelated",
+        actor_label: "user",
+        request_id: "req-unrel",
+        body_hash: "h-unrel",
+        args: "{}",
+        status: "failed",
+        error_code: "cf_error",
+        created_at: 1,
+        updated_at: 1,
+      });
+      await insert("signups", {
+        signup_id: unrelatedJob,
+        install_id: unrelatedId,
+        source: "self-serve",
+        owner_sub: "u-unrelated",
+        slug,
+        job_id: unrelatedJob,
+        vars: JSON.stringify({
+          AUTH_DOMAINS: "",
+          AUTH_PROVIDERS: "google,email",
+          TIER: "trial",
+        }),
+        status: "failed",
+        admitted_at: 1,
+        created_at: 1,
+        updated_at: 1,
+      });
+
+      const { principal: adminP } = await seedAdmin(db, Date.now());
+      const unrelatedRetry = await call(e, adminP, "R12", {
+        params: { id: unrelatedId },
+        body: { requestId: requestId() },
+      });
+      expect(unrelatedRetry.status).toBe(409);
+      expect(unrelatedRetry.code).toBe("slug_taken");
+
+      // Admin R12 on the actual paid signup succeeds (202), excludes its own hold,
+      // and leaves signup_accounts completely untouched!
+      const r12 = await call(e, adminP, "R12", {
+        params: { id: installId },
+        body: { requestId: requestId() },
+      });
+      expect(r12.status).toBe(202);
+      const retryJobId = r12.body.job.id as string;
+      expect(retryJobId).not.toBe(intentRow?.jobId);
+
+      // signup_accounts still points to existing-free-trial-signup, untouched!
+      expect(
+        await db
+          .prepare(
+            "SELECT signup_id, freed_at FROM signup_accounts WHERE owner_sub = ?1",
+          )
+          .bind(ownerSub)
+          .first(),
+      ).toEqual({
+        signup_id: "existing-free-trial-signup",
+        freed_at: null,
+      });
+
+      // Polling immediately sees 'provisioning' again (not stuck on 'failed')!
+      const retriedPoll = await getIntent(e.env, intentId, auth);
+      expect(retriedPoll.status).toBe(200);
+      expect((await retriedPoll.json()) as unknown).toMatchObject({
+        intentId,
+        status: "provisioning",
+        installId,
+      });
+
+      // Once retry finishes (signups.status = 'ready'), polling transitions intent -> 'ready'
+      await db
+        .prepare("UPDATE signups SET status = 'ready' WHERE signup_id = ?1")
+        .bind(intentRow?.jobId)
+        .run();
+      const readyPoll = await getIntent(e.env, intentId, auth);
+      expect(readyPoll.status).toBe(200);
+      expect((await readyPoll.json()) as unknown).toMatchObject({
+        intentId,
+        status: "ready",
+        installId,
+        host: `${slug}.${APP}`,
+      });
+    }
+  });
+
+  it("Finding #4: refuses uninvited account on paid-checkout even with a valid pending referral invite code and leaves the referral untouched", async () => {
+    const createCalls = vi.fn();
+    const e = makePaidEnv({
+      SIGNUPS_ENABLED: "invite",
+      REFERRAL_INVITES: "1",
+      BILLING: makeBilling({ createPaidSignupCheckout: createCalls }),
+    });
+    const code = "ref-valid-code-1";
+    const now = Date.now();
+    await db
+      .prepare(
+        `INSERT INTO referral_invites (code, owner_sub, inviter_email, invited_email, status, created_at, updated_at)
+         VALUES (?1, 'u-inviter', 'inviter@acme.test', 'uninvited@acme.test', 'pending', ?2, ?2)`,
+      )
+      .bind(code, now)
+      .run();
+
+    // Confirm the referral code really is claimable on the free create path
+    expect(
+      await checkInviteClaimable(db, {
+        code,
+        inviteeSub: "u-uninvited-ref",
+        inviteeEmail: "uninvited@acme.test",
+      }),
+    ).toMatchObject({ ok: true });
+
+    const auth = await mintSignupAuth(e.env, {
+      sub: "u-uninvited-ref",
+      email: "uninvited@acme.test",
+    });
+    const res = await postCheckout(
+      e.env,
+      {
+        slug: "ref-bypass-attempt",
+        tier: "solo",
+        interval: "month",
+        seatCount: 1,
+        turnstile: "tok",
+      },
+      auth,
+      {
+        ip: "192.0.2.140",
+        headers: {
+          "x-oa-invite-code": code,
+          cookie: `${auth.cookie}; oa_invite_code=${code}`,
+        },
+      },
+    );
+    expect(res.status).toBe(403);
+    expect((await res.json()) as unknown).toMatchObject({
+      error: { code: "forbidden", details: { reason: "not_invited" } },
+    });
+    expect(createCalls).not.toHaveBeenCalled();
+
+    // Referral row remains completely untouched ('pending') with zero claims
+    expect(
+      await db
+        .prepare("SELECT status FROM referral_invites WHERE code = ?1")
+        .bind(code)
+        .first(),
+    ).toEqual({ status: "pending" });
+    expect(
+      await db
+        .prepare("SELECT COUNT(*) AS n FROM referral_claims WHERE code = ?1")
+        .bind(code)
+        .first(),
+    ).toEqual({ n: 0 });
+  });
+
+  it("Finding #5: same-owner retry after lost createPaidSignupCheckout RPC reply resumes the exact intentId and attaches billingRef, while different owner/params/paid still get 409 slug_taken", async () => {
+    let lostFirstReply = true;
+    const seenIntentIds: string[] = [];
+    const e = makePaidEnv({
+      BILLING: makeBilling({
+        createPaidSignupCheckout: async (input) => {
+          seenIntentIds.push(input.intentId);
+          if (lostFirstReply) {
+            lostFirstReply = false;
+            throw new Error(
+              "RPC connection reset after Stripe created session",
+            );
+          }
+          return {
+            ok: true,
+            billingRef: `bref_recovered_${input.intentId}`,
+            checkoutUrl: `https://checkout.stripe.com/c/pay/cs_recovered_${input.intentId}`,
+            expiresAt: Date.now() + 31 * 60_000,
+          };
+        },
+        getPaidSignupStatus: async () => ({
+          // Billing status probe also transiently fails on first call so hold stays pending_checkout
+          ok: false,
+          error: "unavailable",
+        }),
+      }),
+    });
+    const ownerAuth = await mintSignupAuth(e.env, {
+      sub: "u-retry-owner",
+      email: "retry-owner@acme.test",
+    });
+    const otherAuth = await mintSignupAuth(e.env, {
+      sub: "u-retry-other",
+      email: "retry-other@acme.test",
+    });
+
+    // 1. First request loses RPC reply -> returns 503 without intentId, leaving pending_checkout
+    const r1 = await postCheckout(
+      e.env,
+      {
+        slug: "lost-reply-ws",
+        tier: "team",
+        interval: "year",
+        seatCount: 3,
+        turnstile: "tok",
+      },
+      ownerAuth,
+      { ip: "192.0.2.150" },
+    );
+    expect(r1.status).toBe(503);
+    expect(seenIntentIds).toHaveLength(1);
+    const originalIntentId = seenIntentIds[0] as string;
+    expect(
+      await getPaidIntentForOwner(e.env, originalIntentId, "u-retry-owner"),
+    ).toMatchObject({ status: "pending_checkout", billingRef: null });
+
+    // 2. Another owner gets 409 slug_taken (never resumes someone else's intent!)
+    const otherRes = await postCheckout(
+      e.env,
+      {
+        slug: "lost-reply-ws",
+        tier: "team",
+        interval: "year",
+        seatCount: 3,
+        turnstile: "tok",
+      },
+      otherAuth,
+      { ip: "192.0.2.151" },
+    );
+    expect(otherRes.status).toBe(409);
+    expect((await otherRes.json()) as unknown).toMatchObject({
+      error: { code: "slug_taken" },
+    });
+
+    // 3. Same owner with DIFFERENT params gets 409 slug_taken
+    const diffParams = await postCheckout(
+      e.env,
+      {
+        slug: "lost-reply-ws",
+        tier: "team",
+        interval: "month",
+        seatCount: 3,
+        turnstile: "tok",
+      },
+      ownerAuth,
+      { ip: "192.0.2.152" },
+    );
+    expect(diffParams.status).toBe(409);
+    expect((await diffParams.json()) as unknown).toMatchObject({
+      error: { code: "slug_taken" },
+    });
+
+    // 4. Same owner retries with IDENTICAL params -> resumes exact intentId, attaches billingRef, returns 201!
+    const r2 = await postCheckout(
+      e.env,
+      {
+        slug: "lost-reply-ws",
+        tier: "team",
+        interval: "year",
+        seatCount: 3,
+        turnstile: "tok",
+      },
+      ownerAuth,
+      { ip: "192.0.2.153" },
+    );
+    expect(r2.status).toBe(201);
+    const r2Body = (await r2.json()) as {
+      intentId: string;
+      checkoutUrl: string;
+    };
+    expect(r2Body.intentId).toBe(originalIntentId);
+    expect(r2Body.checkoutUrl).toBe(
+      `https://checkout.stripe.com/c/pay/cs_recovered_${originalIntentId}`,
+    );
+    expect(seenIntentIds).toEqual([originalIntentId, originalIntentId]);
+    expect(
+      await getPaidIntentForOwner(e.env, originalIntentId, "u-retry-owner"),
+    ).toMatchObject({
+      status: "checkout_open",
+      billingRef: `bref_recovered_${originalIntentId}`,
+    });
+
+    // 5. Same owner retrying while already checkout_open with identical params also resumes cleanly (201)
+    const r3 = await postCheckout(
+      e.env,
+      {
+        slug: "lost-reply-ws",
+        tier: "team",
+        interval: "year",
+        seatCount: 3,
+        turnstile: "tok",
+      },
+      ownerAuth,
+      { ip: "192.0.2.154" },
+    );
+    expect(r3.status).toBe(201);
+    expect((await r3.json()) as { intentId: string }).toMatchObject({
+      intentId: originalIntentId,
+    });
+
+    // 6. Once intent is 'paid' (or 'provisioning'), retry gets 409 slug_taken
+    await db
+      .prepare(
+        "UPDATE paid_signup_intents SET status = 'paid' WHERE intent_id = ?1",
+      )
+      .bind(originalIntentId)
+      .run();
+    const afterPaid = await postCheckout(
+      e.env,
+      {
+        slug: "lost-reply-ws",
+        tier: "team",
+        interval: "year",
+        seatCount: 3,
+        turnstile: "tok",
+      },
+      ownerAuth,
+      { ip: "192.0.2.155" },
+    );
+    expect(afterPaid.status).toBe(409);
+    expect((await afterPaid.json()) as unknown).toMatchObject({
+      error: { code: "slug_taken" },
+    });
   });
 });

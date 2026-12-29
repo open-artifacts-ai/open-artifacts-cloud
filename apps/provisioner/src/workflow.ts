@@ -517,7 +517,10 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
   // The API checked the kind against the state before its write: none for
   // a create, failed for a retry.
   checkTransition(kind === "create" ? "none" : "failed", kind, job);
-  if ((job.actor_kind === "user") !== (s.source === "self-serve"))
+  if (
+    kind === "create" &&
+    (job.actor_kind === "user") !== (s.source === "self-serve")
+  )
     throw refused("only a self-serve owner creates a self-serve install");
   const slug = checkSlug(s.slug);
   const testHooks = s.test_hooks === 1;
@@ -557,7 +560,7 @@ async function recheck(ctx: CreateCtx, jobId: string): Promise<CreateJob> {
            AND billing_ref IS NOT NULL
          LIMIT 1`,
       )
-        .bind(jobId, job.install_id, slug, s.owner_sub)
+        .bind(s.signup_id, job.install_id, slug, s.owner_sub)
         .first<{ intent_id: string; tier: string }>(),
     );
     if (
@@ -1089,9 +1092,9 @@ async function done(
         ? [
             db
               .prepare(
-                `UPDATE paid_signup_intents SET status = 'ready', updated_at = ?3 WHERE install_id = ?1 AND job_id = ?2 AND status = 'provisioning' AND ${mine}`,
+                `UPDATE paid_signup_intents SET status = 'ready', updated_at = ?3 WHERE install_id = ?1 AND job_id = ?4 AND status = 'provisioning' AND ${mine}`,
               )
-              .bind(installId, job.jobId, now),
+              .bind(installId, job.jobId, now, job.signupId),
           ]
         : []),
     ]),

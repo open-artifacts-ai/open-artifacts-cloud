@@ -17,6 +17,7 @@ import {
   event,
   NOW,
   seedCreate,
+  seedJob,
   stepRunner,
   type World,
   world,
@@ -380,5 +381,99 @@ describe("ProvisionInstall: paid multi-workspace signup wiring", () => {
         "pi_000000000000000000000006",
       ),
     ).toEqual({ status: "ready" });
+  });
+
+  it("Finding #3: Admin R12 retry of failed paid Solo & Team self-serve signups succeeds via stable signup_id, skips soloStart, leaves signup_accounts untouched, and marks paid_signup_intents ready", async () => {
+    for (const cfg of [
+      {
+        slug: "paid-r12-solo-wf",
+        signupTier: "trial" as const,
+        intentTier: "solo" as const,
+        intentId: "pi_000000000000000000000011",
+        billingRef: "bref_r12_solo",
+      },
+      {
+        slug: "paid-r12-team-wf",
+        signupTier: "team" as const,
+        intentTier: "team" as const,
+        intentId: "pi_000000000000000000000012",
+        billingRef: "bref_r12_team",
+      },
+    ]) {
+      soloStart.mockClear();
+      const s = seedCreate(w, {
+        slug: cfg.slug,
+        source: "self-serve",
+        tier: cfg.signupTier,
+        sendWelcome: true,
+      });
+      // Real paid fulfillment never inserts a signup_accounts row (remove the
+      // free-trial row added by seedCreate's generic self-serve helper).
+      w.db
+        .prepare("DELETE FROM signup_accounts WHERE owner_sub = ?")
+        .run(s.sub as string);
+      insertPaidIntent(w, {
+        intentId: cfg.intentId,
+        ownerSub: s.sub as string,
+        slug: cfg.slug,
+        tier: cfg.intentTier,
+        billingRef: cfg.billingRef,
+        status: "provisioning",
+        installId: s.installId,
+        // paid_signup_intents.job_id stores the initial create job ID (= stable signup_id)
+        jobId: s.signupId,
+      });
+
+      // Initial create fails transiently on health
+      w.fake.health = () => new Response(null, { status: 503 });
+      const firstRun = await run(w, s.jobId);
+      w.fake.health = undefined;
+      expect(firstRun.error).not.toBeNull();
+      expect(w.job(s.jobId)?.status).toBe("failed");
+      expect(w.signup(s.signupId)?.status).toBe("failed");
+      expect(
+        w.get(
+          "SELECT status FROM paid_signup_intents WHERE intent_id = ?",
+          cfg.intentId,
+        ),
+      ).toEqual({ status: "provisioning" });
+
+      // Admin R12 creates a new retry job (retryJobId !== s.signupId) with actor_kind='admin'
+      const retryJobId = seedJob(w, {
+        kind: "retry",
+        installId: s.installId,
+        signupId: s.signupId,
+      });
+      expect(retryJobId).not.toBe(s.signupId);
+      w.db
+        .prepare("UPDATE jobs SET workflow = 'provision_install' WHERE id = ?")
+        .run(retryJobId);
+      w.db
+        .prepare(
+          "UPDATE signups SET job_id = ?, status = 'queued', error = NULL WHERE signup_id = ?",
+        )
+        .run(retryJobId, s.signupId);
+
+      const retryRun = await run(w, retryJobId);
+      expect(retryRun.error).toBeNull();
+      expect(soloStart).not.toHaveBeenCalled();
+      expect(retryRun.log.some((l) => l.name === "solo_start")).toBe(false);
+      expect(w.job(retryJobId)?.status).toBe("done");
+      expect(w.install(s.installId)?.state).toBe("active");
+      expect(w.signup(s.signupId)).toMatchObject({
+        status: "ready",
+        solo_started_at: null,
+        solo_skipped_at: null,
+      });
+      expect(
+        w.get(
+          "SELECT status FROM paid_signup_intents WHERE intent_id = ?",
+          cfg.intentId,
+        ),
+      ).toEqual({ status: "ready" });
+      expect(w.get("SELECT COUNT(*) AS n FROM signup_accounts")).toEqual({
+        n: 0,
+      });
+    }
   });
 });
