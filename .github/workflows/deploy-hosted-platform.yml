@@ -167,8 +167,11 @@ jobs:
           OA_OWNER_EMAIL: ${{ secrets.OA_OWNER_EMAIL }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_DIRECTORY_CLIENT_SECRET: ${{ secrets.GOOGLE_DIRECTORY_CLIENT_SECRET }}
-          GITHUB_MCP_CLIENT_ID: ${{ secrets.GITHUB_MCP_CLIENT_ID }}
-          GITHUB_MCP_CLIENT_SECRET: ${{ secrets.GITHUB_MCP_CLIENT_SECRET }}
+          # GitHub Actions reserves the GITHUB_ secret prefix, so the GitHub
+          # Environment secrets are named CONNECTOR_GITHUB_CLIENT_{ID,SECRET}
+          # and mapped to GITHUB_MCP_CLIENT_{ID,SECRET} for oa-<p>-auth-broker.
+          GITHUB_MCP_CLIENT_ID: ${{ secrets.CONNECTOR_GITHUB_CLIENT_ID }}
+          GITHUB_MCP_CLIENT_SECRET: ${{ secrets.CONNECTOR_GITHUB_CLIENT_SECRET }}
           SLACK_MCP_CLIENT_ID: ${{ secrets.SLACK_MCP_CLIENT_ID }}
           SLACK_MCP_CLIENT_SECRET: ${{ secrets.SLACK_MCP_CLIENT_SECRET }}
           GOOGLE_MCP_CLIENT_ID: ${{ secrets.GOOGLE_MCP_CLIENT_ID }}

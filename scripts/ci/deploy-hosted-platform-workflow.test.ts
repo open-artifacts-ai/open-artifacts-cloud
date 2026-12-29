@@ -206,16 +206,18 @@ describe("deploy-hosted-platform.yml", () => {
     ]);
     // The connector presets' optional OAuth apps (#1080, open-artifacts#6066):
     // the Environment's own secrets, passed as they are (an unset one is empty,
-    // so the preset stays not_configured).
-    for (const k of [
-      "GITHUB_MCP_CLIENT_ID",
-      "GITHUB_MCP_CLIENT_SECRET",
-      "SLACK_MCP_CLIENT_ID",
-      "SLACK_MCP_CLIENT_SECRET",
-      "GOOGLE_MCP_CLIENT_ID",
-      "GOOGLE_MCP_CLIENT_SECRET",
+    // so the preset stays not_configured). GitHub Actions forbids the reserved
+    // GITHUB_ secret prefix, so the GitHub MCP connector maps
+    // CONNECTOR_GITHUB_CLIENT_{ID,SECRET} -> GITHUB_MCP_CLIENT_*.
+    for (const [envName, secretName] of [
+      ["GITHUB_MCP_CLIENT_ID", "CONNECTOR_GITHUB_CLIENT_ID"],
+      ["GITHUB_MCP_CLIENT_SECRET", "CONNECTOR_GITHUB_CLIENT_SECRET"],
+      ["SLACK_MCP_CLIENT_ID", "SLACK_MCP_CLIENT_ID"],
+      ["SLACK_MCP_CLIENT_SECRET", "SLACK_MCP_CLIENT_SECRET"],
+      ["GOOGLE_MCP_CLIENT_ID", "GOOGLE_MCP_CLIENT_ID"],
+      ["GOOGLE_MCP_CLIENT_SECRET", "GOOGLE_MCP_CLIENT_SECRET"],
     ])
-      expect(env[k]).toBe(`\${{ secrets.${k} }}`);
+      expect(env[envName]).toBe(`\${{ secrets.${secretName} }}`);
     // Optional brokered sign-in providers (open-artifacts#3087): passed as
     // they are so unset groups fail closed or preserve complete live Worker
     // secrets. GitHub Actions forbids the reserved GITHUB_ secret prefix, so

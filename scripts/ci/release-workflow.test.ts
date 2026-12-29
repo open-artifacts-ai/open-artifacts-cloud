@@ -518,13 +518,13 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
   });
 
   it("every deploy-env.sh step passes the connector presets' six optional Environment secrets, as deploy-hosted-platform.yml does (#1080, open-artifacts#6066)", () => {
-    const NAMES = [
-      "GITHUB_MCP_CLIENT_ID",
-      "GITHUB_MCP_CLIENT_SECRET",
-      "SLACK_MCP_CLIENT_ID",
-      "SLACK_MCP_CLIENT_SECRET",
-      "GOOGLE_MCP_CLIENT_ID",
-      "GOOGLE_MCP_CLIENT_SECRET",
+    const PAIRS: [string, string][] = [
+      ["GITHUB_MCP_CLIENT_ID", "CONNECTOR_GITHUB_CLIENT_ID"],
+      ["GITHUB_MCP_CLIENT_SECRET", "CONNECTOR_GITHUB_CLIENT_SECRET"],
+      ["SLACK_MCP_CLIENT_ID", "SLACK_MCP_CLIENT_ID"],
+      ["SLACK_MCP_CLIENT_SECRET", "SLACK_MCP_CLIENT_SECRET"],
+      ["GOOGLE_MCP_CLIENT_ID", "GOOGLE_MCP_CLIENT_ID"],
+      ["GOOGLE_MCP_CLIENT_SECRET", "GOOGLE_MCP_CLIENT_SECRET"],
     ];
     const manual = parse(
       readFileSync(join(DIR, "deploy-hosted-platform.yml"), "utf8"),
@@ -540,9 +540,11 @@ describe("release.yml: one run at one commit (cloud #729 PR 2)", () => {
       /scripts\/ops\/deploy-env\.sh/.test(s.run ?? ""),
     ).env;
     for (const [n, s] of deploys)
-      for (const k of NAMES) {
-        expect(s.env[k], `${n} ${k}`).toBe(`\${{ secrets.${k} }}`);
-        expect(s.env[k], `${n} ${k}`).toBe(manualEnv[k]);
+      for (const [envName, secretName] of PAIRS) {
+        expect(s.env[envName], `${n} ${envName}`).toBe(
+          `\${{ secrets.${secretName} }}`,
+        );
+        expect(s.env[envName], `${n} ${envName}`).toBe(manualEnv[envName]);
       }
   });
 
