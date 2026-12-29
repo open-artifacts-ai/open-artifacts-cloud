@@ -6,7 +6,7 @@ import {
   readBody,
   withCred,
 } from "../src/http.ts";
-import { guardProdClean } from "../src/prod.ts";
+import { guardProdClean, PROD_CLEAN_GUARD_TIMEOUT_MS } from "../src/prod.ts";
 import { crossCheck, prepareSide, type Side } from "../src/refused.ts";
 import { proof } from "../src/report.ts";
 import { loadTargets, type Target, type Targets } from "../src/targets.ts";
@@ -39,22 +39,26 @@ const me = (cred: Cred, t: Target) =>
   new Request(`${t.app}/api/v1/me`, withCred(cred));
 
 describe("guard", () => {
-  it("prod is clean (no test hooks on any prod install)", async (ctx) => {
-    // Also fails a prod install whose script binds DOCS_PREVIEW (staging
-    // only, open-artifacts#2641): prodClean reads each install's settings.
-    // Staging with no prod probe throws ProdDirty("prod probe not configured");
-    // prodClean reads the OIDC inventory JWT from the secrets dir
-    // (REDLINE_PROD_INVENTORY_OIDC, minted by the redline job in W12); without
-    // it the case fails inventory_unconfigured.
-    // Before the prod deploy (#1014) the inventory answers 503
-    // schema_missing; that is pre-prod n/a only while the prod admin host
-    // does not resolve (report.ts PRE_PROD_GUARD), else the case fails.
-    const r = await guardProdClean(T);
-    if (r === "not-applicable")
-      return proof(ctx, "not-applicable", "local mode");
-    if (r.level === "not-applicable")
-      return proof(ctx, "not-applicable", r.reason);
-  });
+  it(
+    "prod is clean (no test hooks on any prod install)",
+    async (ctx) => {
+      // Also fails a prod install whose script binds DOCS_PREVIEW (staging
+      // only, open-artifacts#2641): prodClean reads each install's settings.
+      // Staging with no prod probe throws ProdDirty("prod probe not configured");
+      // prodClean reads the OIDC inventory JWT from the secrets dir
+      // (REDLINE_PROD_INVENTORY_OIDC, minted by the redline job in W12); without
+      // it the case fails inventory_unconfigured.
+      // Before the prod deploy (#1014) the inventory answers 503
+      // schema_missing; that is pre-prod n/a only while the prod admin host
+      // does not resolve (report.ts PRE_PROD_GUARD), else the case fails.
+      const r = await guardProdClean(T);
+      if (r === "not-applicable")
+        return proof(ctx, "not-applicable", "local mode");
+      if (r.level === "not-applicable")
+        return proof(ctx, "not-applicable", r.reason);
+    },
+    PROD_CLEAN_GUARD_TIMEOUT_MS,
+  );
 });
 
 describe("hooks", () => {
