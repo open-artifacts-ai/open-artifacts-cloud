@@ -171,89 +171,92 @@ export async function preflightWorkspaces(
   const gates = deps.gates;
 
   const checkOne = async (installId: string): Promise<PreflightResult> => {
-    const row = byId.get(installId);
-    if (!row || !SERVING.has(row.state)) return unavailable();
-    const { authDomains, authProviders } = parseInstallVars(row.vars);
-    if (!gates) return unavailable(authDomains, authProviders);
-    const shared = row.topology === "shared";
-    if (!shared && (row.topology !== "dedicated" || !env.DISPATCHER))
-      return unavailable(authDomains, authProviders);
-
-    const props: GatewayPreflightProps = {
-      mcpGateway: {
-        v: 1,
-        mode: "preflight",
-        workspaceId: `hosted:${installId}`,
-        email: identity.email,
-        method: identity.method,
-        sub: identity.method === "google" ? identity.sub : null,
-        hd: identity.method === "google" ? identity.hd : null,
-      },
-      ...(env.BILLING
-        ? {
-            BILLING: gates.BillingGate({
-              props: { installId, appHost: row.app_host },
-            }),
-          }
-        : {}),
-    };
-
-    const controller = new AbortController();
+    let authDomains: string[] = [];
+    let authProviders: ("google" | "email")[] = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeoutPromise = new Promise<"timeout">((resolve) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        resolve("timeout");
-      }, timeoutMs);
-    });
-
-    const run = (async (): Promise<PreflightResult> => {
-      if (!shared) await checkDedicated(env.TENANT_CONFIG, installId);
-      const worker = shared
-        ? await sharedWorker(env, installId, row.app_host, props)
-        : (env.DISPATCHER as DispatchNamespace).get(
-            names(installId, env.OA_ENV).script,
-            { props },
-          );
-      const res = await worker.fetch(
-        new Request(`https://${row.app_host}${GATEWAY_ADMIT_CHECK_PATH}`, {
-          method: "POST",
-          signal: controller.signal,
-        }),
-      );
-      if (res.status !== 200) {
-        await res.body?.cancel();
-        return unavailable(authDomains, authProviders);
-      }
-      const text = await readBody(res, 2048);
-      if (text === null) return unavailable(authDomains, authProviders);
-      let body: unknown;
-      try {
-        body = JSON.parse(text);
-      } catch {
-        return unavailable(authDomains, authProviders);
-      }
-      if (!body || typeof body !== "object" || Array.isArray(body))
-        return unavailable(authDomains, authProviders);
-      const rec = body as { ok?: unknown; reason?: unknown };
-      if (rec.ok === true) return { status: "ok", authDomains, authProviders };
-      if (
-        rec.ok === false &&
-        typeof rec.reason === "string" &&
-        rec.reason.length > 0
-      )
-        return {
-          status: "refused",
-          reason: rec.reason,
-          authDomains,
-          authProviders,
-        };
-      return unavailable(authDomains, authProviders);
-    })();
-    // Prevent unhandled rejection if timeout wins before `run` settles.
-    run.catch(() => {});
-
     try {
+      const row = byId.get(installId);
+      if (!row || !SERVING.has(row.state)) return unavailable();
+      ({ authDomains, authProviders } = parseInstallVars(row.vars));
+      if (!gates) return unavailable(authDomains, authProviders);
+      const shared = row.topology === "shared";
+      if (!shared && (row.topology !== "dedicated" || !env.DISPATCHER))
+        return unavailable(authDomains, authProviders);
+
+      const props: GatewayPreflightProps = {
+        mcpGateway: {
+          v: 1,
+          mode: "preflight",
+          workspaceId: `hosted:${installId}`,
+          email: identity.email,
+          method: identity.method,
+          sub: identity.method === "google" ? identity.sub : null,
+          hd: identity.method === "google" ? identity.hd : null,
+        },
+        ...(env.BILLING
+          ? {
+              BILLING: gates.BillingGate({
+                props: { installId, appHost: row.app_host },
+              }),
+            }
+          : {}),
+      };
+
+      const controller = new AbortController();
+      const timeoutPromise = new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve("timeout");
+        }, timeoutMs);
+      });
+
+      const run = (async (): Promise<PreflightResult> => {
+        if (!shared) await checkDedicated(env.TENANT_CONFIG, installId);
+        const worker = shared
+          ? await sharedWorker(env, installId, row.app_host, props)
+          : (env.DISPATCHER as DispatchNamespace).get(
+              names(installId, env.OA_ENV).script,
+              { props },
+            );
+        const res = await worker.fetch(
+          new Request(`https://${row.app_host}${GATEWAY_ADMIT_CHECK_PATH}`, {
+            method: "POST",
+            signal: controller.signal,
+          }),
+        );
+        if (res.status !== 200) {
+          await res.body?.cancel();
+          return unavailable(authDomains, authProviders);
+        }
+        const text = await readBody(res, 2048);
+        if (text === null) return unavailable(authDomains, authProviders);
+        let body: unknown;
+        try {
+          body = JSON.parse(text);
+        } catch {
+          return unavailable(authDomains, authProviders);
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body))
+          return unavailable(authDomains, authProviders);
+        const rec = body as { ok?: unknown; reason?: unknown };
+        if (rec.ok === true)
+          return { status: "ok", authDomains, authProviders };
+        if (
+          rec.ok === false &&
+          typeof rec.reason === "string" &&
+          rec.reason.length > 0
+        )
+          return {
+            status: "refused",
+            reason: rec.reason,
+            authDomains,
+            authProviders,
+          };
+        return unavailable(authDomains, authProviders);
+      })();
+      // Prevent unhandled rejection if timeout wins before `run` settles.
+      run.catch(() => {});
+
       const winner = await Promise.race([run, timeoutPromise]);
       if (winner === "timeout") return unavailable(authDomains, authProviders);
       return winner;

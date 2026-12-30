@@ -1086,10 +1086,11 @@ export interface HostedChoice {
 
 /**
  * What the person picked, checked again: a verified flow of this browser for
- * this exact request, and the submitted workspace ids intersected with the
+ * this exact request, and every submitted workspace id verified against the
  * index as it reads now AND re-checked via admission preflight (an id from the
- * form is never trusted on its own). `needSelection` is approve; the
- * custom-domain step allows none.
+ * form is never trusted on its own, and missing/stale ids reject with a fresh
+ * picker rather than silently narrowing the grant). `needSelection` is approve;
+ * the custom-domain step allows none when zero ids are submitted.
  */
 export async function verifiedChoice(
   c: Ctx,
@@ -1127,6 +1128,12 @@ export async function verifiedChoice(
   const workspaces = found
     .filter((d) => pick.has(d.workspace.id))
     .map((d) => d.workspace);
+  if (pick.size > 0 && workspaces.length !== pick.size) {
+    return {
+      ok: false,
+      response: await pickerResponse(c, flow, email, { status: 400 }),
+    };
+  }
   const fail = (message: string) => ({
     ok: false as const,
     response: errorPage(env, 400, "Choose a workspace", message),

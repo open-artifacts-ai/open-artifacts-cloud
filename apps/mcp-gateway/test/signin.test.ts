@@ -1004,27 +1004,39 @@ describe("the picker", () => {
     expect(o.b.jar.has(SIGNIN_COOKIE)).toBe(false);
   });
 
-  it("a tampered ws is dropped, and a default outside the selection is the error page", async () => {
+  it("a tampered ws rejects with a fresh 400 picker, and a default outside the selection is the error page", async () => {
     await w.list(ADA, [hit("acme"), hit("beta")]);
     const o = await open(w);
     const { html } = await emailSignIn(w, o);
     const ghost = "hosted:izzzzzzzzzz9";
-    const bad = await o.b.post(
+    // Submitting an unindexed/forged ws id alongside an indexed one fails closed with a fresh 400 picker.
+    const tampered = await o.b.post(
       entries(html, [
         ["action", "hosted_approve"],
         ["ws", `hosted:${INSTALLS.acme}`],
         ["ws", ghost],
-        ["default", ghost],
+        ["default", `hosted:${INSTALLS.acme}`],
       ]),
     );
-    expect(bad.status).toBe(400);
+    expect(tampered.status).toBe(400);
     expect(await rowsOf("grants")).toHaveLength(0);
-    // The flow survived the refusal: the corrected form still works.
-    const ok = await o.b.post(
-      entries(html, [
+    const freshHtml = await tampered.text();
+    expect(freshHtml).toContain("Choose which workspaces Claude can use");
+    // A default outside the submitted indexed selection returns the 400 error page.
+    const badDefault = await o.b.post(
+      entries(freshHtml, [
         ["action", "hosted_approve"],
         ["ws", `hosted:${INSTALLS.acme}`],
-        ["ws", ghost],
+        ["default", `hosted:${INSTALLS.beta}`],
+      ]),
+    );
+    expect(badDefault.status).toBe(400);
+    expect(await rowsOf("grants")).toHaveLength(0);
+    // The flow survived both refusals: approving the valid subset succeeds.
+    const ok = await o.b.post(
+      entries(freshHtml, [
+        ["action", "hosted_approve"],
+        ["ws", `hosted:${INSTALLS.acme}`],
         ["default", `hosted:${INSTALLS.acme}`],
       ]),
     );
@@ -1034,16 +1046,30 @@ describe("the picker", () => {
     ).toEqual([`hosted:${INSTALLS.acme}`]);
   });
 
-  it("approve ignores ids the index no longer lists (an install that stopped serving)", async () => {
+  it("approve fails closed with a fresh 400 picker when a submitted id disappeared from the index", async () => {
     await w.list(ADA, [hit("acme"), hit("beta")]);
     const o = await open(w);
     const { html } = await emailSignIn(w, o);
     await w.list(ADA, [hit("acme")]); // beta turned suspended after the page rendered
-    const ok = await o.b.post(
+    const stale = await o.b.post(
       entries(html, [
         ["action", "hosted_approve"],
         ["ws", `hosted:${INSTALLS.acme}`],
         ["ws", `hosted:${INSTALLS.beta}`],
+        ["default", `hosted:${INSTALLS.acme}`],
+      ]),
+    );
+    expect(stale.status).toBe(400);
+    expect(await rowsOf("grants")).toHaveLength(0);
+    expect(await rowsOf("hosted_flows")).toHaveLength(1);
+    const refreshed = await stale.text();
+    expect(refreshed).toContain("Allow Claude to access acme?");
+    expect(refreshed).not.toContain(`hosted:${INSTALLS.beta}`);
+    // Submitting from the refreshed picker succeeds and mints the acme grant.
+    const ok = await o.b.post(
+      entries(refreshed, [
+        ["action", "hosted_approve"],
+        ["ws", `hosted:${INSTALLS.acme}`],
         ["default", `hosted:${INSTALLS.acme}`],
       ]),
     );
@@ -1410,21 +1436,46 @@ describe("a custom domain from the picker", () => {
     expect(await rowsOf("pending_authorizations")).toHaveLength(0);
   });
 
-  it("a hosted id that the index does not list is not carried into the grant", async () => {
-    await w.list(ADA, [hit("acme")]);
+  it("a hosted id missing from the index rejects hosted_custom with a fresh 400 picker instead of silently narrowing", async () => {
+    await w.list(ADA, [hit("acme"), hit("beta")]);
     const o = await open(w);
     const { html } = await emailSignIn(w, o);
-    const { res } = await upstream(o, html, [
+    // beta disappeared after the picker rendered.
+    await w.list(ADA, [hit("acme")]);
+    const partial = await upstream(o, html, [
       ["ws", `hosted:${INSTALLS.acme}`],
-      ["ws", `hosted:${INSTALLS.cyan}`],
+      ["ws", `hosted:${INSTALLS.beta}`],
       ["default", `hosted:${INSTALLS.acme}`],
     ]);
-    expect(res.status).toBe(303);
+    expect(partial.res.status).toBe(400);
+    expect(partial.res.headers.get("location")).toBeNull();
+    expect(await rowsOf("pending_authorizations")).toHaveLength(0);
+    expect(await rowsOf("hosted_flows")).toHaveLength(1);
+    const refreshed1 = await partial.res.text();
+    expect(refreshed1).toContain("Allow Claude to access acme?");
+
+    // Even when BOTH submitted ids disappeared from the index, reject with a fresh 400 picker.
+    await w.list(ADA, []);
+    const allGone = await upstream(o, refreshed1, [
+      ["ws", `hosted:${INSTALLS.acme}`],
+      ["ws", `hosted:${INSTALLS.beta}`],
+      ["default", `hosted:${INSTALLS.acme}`],
+    ]);
+    expect(allGone.res.status).toBe(400);
+    expect(allGone.res.headers.get("location")).toBeNull();
+    expect(await rowsOf("pending_authorizations")).toHaveLength(0);
+    expect(await rowsOf("hosted_flows")).toHaveLength(1);
+    const refreshed2 = await allGone.res.text();
+    expect(refreshed2).toContain("No workspaces found");
+
+    // Genuine empty custom submission (0 ws params) from the refreshed zero picker still proceeds (303).
+    const emptyCustom = await upstream(o, refreshed2, []);
+    expect(emptyCustom.res.status).toBe(303);
+    expect(
+      new URL(emptyCustom.res.headers.get("location") as string).origin,
+    ).toBe(WS_ORIGIN);
     const [pending] = await rowsOf("pending_authorizations");
-    const carried = JSON.parse(pending?.hosted as string) as {
-      ws: { id: string }[];
-    };
-    expect(carried.ws.map((x) => x.id)).toEqual([`hosted:${INSTALLS.acme}`]);
+    expect(pending?.hosted).toBeNull();
   });
 });
 
@@ -1796,6 +1847,54 @@ describe("workspace picker admission preflight (cloud #869)", () => {
     expect(g3.html).toContain("Can't connect Claude to acme");
     expect(g3.html).toContain("Can&#39;t reach");
     expect(w3.preflightCalls).toHaveLength(0);
+  });
+
+  it("isolates a per-install BillingGate constructor throw so only that row fails closed as unavailable", async () => {
+    const flakyGates: GateExports = {
+      ...TEST_GATES,
+      BillingGate: ({ props }) => {
+        if (props.installId === INSTALLS.beta)
+          throw new Error("billing gate boom");
+        return TEST_GATES.BillingGate({ props });
+      },
+    };
+    const flakyW = world({}, { gates: flakyGates });
+    await flakyW.list(ADA, [hit("acme"), hit("beta")]);
+    const o = await open(flakyW);
+    const g = await googleSignIn(flakyW, o);
+    expect(g.back.status).toBe(200);
+    expect(g.html).toContain("Choose which workspaces Claude can use");
+    expect(g.html).toContain(`value="hosted:${INSTALLS.acme}"`);
+    expect(g.html).not.toContain(`value="hosted:${INSTALLS.beta}"`);
+    expect(g.html).toContain("Can&#39;t reach");
+    expect(g.html).toContain("Approve 1 workspace");
+
+    // Approving acme + beta fails closed with a fresh 400 picker and 0 grants.
+    const forged = await o.b.post(
+      entries(g.html, [
+        ["action", "hosted_approve"],
+        ["ws", `hosted:${INSTALLS.acme}`],
+        ["ws", `hosted:${INSTALLS.beta}`],
+        ["default", `hosted:${INSTALLS.acme}`],
+      ]),
+    );
+    expect(forged.status).toBe(400);
+    expect(await rowsOf("grants")).toHaveLength(0);
+    const freshHtml = await forged.text();
+    expect(freshHtml).toContain("Can&#39;t reach");
+
+    // Approving only selectable acme succeeds (303).
+    const ok = await o.b.post(
+      entries(freshHtml, [
+        ["action", "hosted_approve"],
+        ["ws", `hosted:${INSTALLS.acme}`],
+        ["default", `hosted:${INSTALLS.acme}`],
+      ]),
+    );
+    expect(ok.status).toBe(303);
+    expect(
+      (await rowsOf("grant_workspaces")).map((r) => r.workspace_id),
+    ).toEqual([`hosted:${INSTALLS.acme}`]);
   });
 
   it("enforces per-call preflight timeout using fake timers without blocking fast workspaces", async () => {
