@@ -1,3 +1,8 @@
+import type {
+  OnboardingCompanySizeFilter,
+  OnboardingPrimaryRoleFilter,
+  OnboardingUseCaseFilter,
+} from "@oa/provision/onboarding-profile";
 import {
   type Attention,
   type InstallState,
@@ -40,6 +45,21 @@ import {
   stepCount,
   tierText,
 } from "../components/labels";
+import {
+  fmtProfileDate,
+  hasRecordedOnboardingProfile,
+  ONBOARDING_COMPANY_SIZE_LABELS,
+  ONBOARDING_COMPANY_SIZES,
+  ONBOARDING_FILTER_UNSET,
+  ONBOARDING_NOT_SET_LABEL,
+  ONBOARDING_PRIMARY_ROLE_LABELS,
+  ONBOARDING_PRIMARY_ROLES,
+  ONBOARDING_USE_CASE_LABELS,
+  ONBOARDING_USE_CASES,
+  parseCompanySizeFilter,
+  parsePrimaryRoleFilter,
+  parseUseCaseFilter,
+} from "../components/onboardingProfile";
 import { canSeePii, useCan, useEnv, useMe } from "../hooks/useEnv";
 import { usePaging } from "../hooks/usePaging";
 import { LoadError } from "../layout/LoadError";
@@ -259,19 +279,51 @@ export function Installs() {
     ? "Search slug, id, host or email"
     : "Search slug, id or host";
   const navigate = useNavigate();
-  const filter = parseStateFilter(
-    (useSearch({ strict: false }) as { state?: unknown }).state,
-  );
+  const searchParams = useSearch({ strict: false }) as {
+    state?: unknown;
+    use_case?: unknown;
+    primary_role?: unknown;
+    company_size?: unknown;
+  };
+  const filter = parseStateFilter(searchParams.state);
+  const useCase = parseUseCaseFilter(searchParams.use_case);
+  const primaryRole = parsePrimaryRoleFilter(searchParams.primary_role);
+  const companySize = parseCompanySizeFilter(searchParams.company_size);
   const state = filter === ATTENTION ? undefined : filter;
   const [typed, setTyped] = useState("");
   const [q, setQ] = useState("");
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 } | null>(null);
-  // Keyed on the filter and search: a new one starts at page 1 in the same
+  // Keyed on all filters and search: a new one starts at page 1 in the same
   // render, whether picked here or by Back/Forward, so no cursor from the old
   // filter is ever sent with the new one.
-  const paging = usePaging(`${filter ?? ""}\u0000${q}`);
-  const setFilter = (f: StateFilter | undefined) => {
-    void navigate({ to: "/installs", search: f ? { state: f } : {} });
+  const paging = usePaging(
+    `${filter ?? ""}\u0000${q}\u0000${useCase ?? ""}\u0000${primaryRole ?? ""}\u0000${companySize ?? ""}`,
+  );
+  const updateSearch = (patch: {
+    state?: StateFilter | undefined;
+    use_case?: OnboardingUseCaseFilter | undefined;
+    primary_role?: OnboardingPrimaryRoleFilter | undefined;
+    company_size?: OnboardingCompanySizeFilter | undefined;
+  }) => {
+    const nextState = "state" in patch ? patch.state : filter;
+    const nextUseCase = "use_case" in patch ? patch.use_case : useCase;
+    const nextRole = "primary_role" in patch ? patch.primary_role : primaryRole;
+    const nextSize = "company_size" in patch ? patch.company_size : companySize;
+    void navigate({
+      to: "/installs",
+      search: {
+        ...(nextState ? { state: nextState } : {}),
+        ...(nextUseCase ? { use_case: nextUseCase } : {}),
+        ...(nextRole ? { primary_role: nextRole } : {}),
+        ...(nextSize ? { company_size: nextSize } : {}),
+      },
+    });
+  };
+  const setFilter = (f: StateFilter | undefined) => updateSearch({ state: f });
+  const clearFilters = () => {
+    setTyped("");
+    setQ("");
+    void navigate({ to: "/installs", search: {} });
   };
   // The search runs on the server (R2 `q`) once typing pauses.
   useEffect(() => {
@@ -287,6 +339,9 @@ export function Installs() {
       cursor: paging.cursor,
       state,
       q: q || undefined,
+      use_case: useCase,
+      primary_role: primaryRole,
+      company_size: companySize,
     }),
   );
   const jobs = useMemo(
@@ -312,7 +367,10 @@ export function Installs() {
       return (av < bv ? -1 : av > bv ? 1 : 0) * sort.dir;
     });
   }, [list.data, sort, filter, alerted]);
-  const filtering = !!filter || !!q || paging.canPrev;
+  const hasOnboardingFilter = !!useCase || !!primaryRole || !!companySize;
+  const hasActiveFilters =
+    !!filter || !!q || !!typed.trim() || hasOnboardingFilter;
+  const filtering = !!filter || !!q || hasOnboardingFilter || paging.canPrev;
   // Nothing to search or filter yet: the empty card carries the next step.
   const none =
     !filtering && list.data?.items.length === 0 && !list.data.nextCursor;
@@ -390,6 +448,76 @@ export function Installs() {
               <SelectItem value={ATTENTION}>Needs attention</SelectItem>
             </SelectContent>
           </Select>
+          <select
+            className={`oa-filter-select${useCase ? " is-active" : ""}`}
+            data-filter="useCase"
+            aria-label="Use case"
+            value={useCase ?? ""}
+            onChange={(e) =>
+              updateSearch({ use_case: parseUseCaseFilter(e.target.value) })
+            }
+          >
+            <option value="">Use case: All</option>
+            {ONBOARDING_USE_CASES.map((uc) => (
+              <option key={uc} value={uc}>
+                {ONBOARDING_USE_CASE_LABELS[uc]}
+              </option>
+            ))}
+            <option value={ONBOARDING_FILTER_UNSET}>
+              {ONBOARDING_NOT_SET_LABEL}
+            </option>
+          </select>
+          <select
+            className={`oa-filter-select${primaryRole ? " is-active" : ""}`}
+            data-filter="primaryRole"
+            aria-label="Primary role"
+            value={primaryRole ?? ""}
+            onChange={(e) =>
+              updateSearch({
+                primary_role: parsePrimaryRoleFilter(e.target.value),
+              })
+            }
+          >
+            <option value="">Primary role: All</option>
+            {ONBOARDING_PRIMARY_ROLES.map((role) => (
+              <option key={role} value={role}>
+                {ONBOARDING_PRIMARY_ROLE_LABELS[role]}
+              </option>
+            ))}
+            <option value={ONBOARDING_FILTER_UNSET}>
+              {ONBOARDING_NOT_SET_LABEL}
+            </option>
+          </select>
+          <select
+            className={`oa-filter-select${companySize ? " is-active" : ""}`}
+            data-filter="companySize"
+            aria-label="Company size"
+            value={companySize ?? ""}
+            onChange={(e) =>
+              updateSearch({
+                company_size: parseCompanySizeFilter(e.target.value),
+              })
+            }
+          >
+            <option value="">Company size: All</option>
+            {ONBOARDING_COMPANY_SIZES.map((sz) => (
+              <option key={sz} value={sz}>
+                {ONBOARDING_COMPANY_SIZE_LABELS[sz]}
+              </option>
+            ))}
+            <option value={ONBOARDING_FILTER_UNSET}>
+              {ONBOARDING_NOT_SET_LABEL}
+            </option>
+          </select>
+          {hasActiveFilters && (
+            <button
+              type="button"
+              className="oa-clear-btn"
+              onClick={clearFilters}
+            >
+              Clear filters
+            </button>
+          )}
           <span className="oa-spacer" />
           {mayCreate && (
             <Link to="/installs/new" className="oa-cta">
@@ -409,6 +537,17 @@ export function Installs() {
           )}
         </div>
       )}
+      {list.data && !none && (
+        <div className="oa-result-row">
+          <p className="oa-count" data-testid="installs-count">
+            {world.data
+              ? paging.canPrev || list.data.nextCursor
+                ? `Showing ${rows.length} on this page (${world.data.installs.total} total)`
+                : `Showing ${rows.length} of ${world.data.installs.total} ${world.data.installs.total === 1 ? "workspace" : "workspaces"}`
+              : `Showing ${rows.length} ${rows.length === 1 ? "workspace" : "workspaces"}`}
+          </p>
+        </div>
+      )}
       {list.isError ? (
         <LoadError
           title="Couldn't load installs"
@@ -417,8 +556,24 @@ export function Installs() {
         />
       ) : list.data && list.data.items.length === 0 ? (
         filtering ? (
-          <div className="oa-card oa-empty">
-            <p>No installs match.</p>
+          <div
+            className="oa-card oa-empty"
+            data-testid="installs-filtered-empty"
+          >
+            <p>
+              {hasOnboardingFilter
+                ? "No workspaces match the selected filters."
+                : "No installs match."}
+            </p>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                className="oa-clear-btn oa-empty-clear"
+                onClick={clearFilters}
+              >
+                Clear filters
+              </button>
+            )}
           </div>
         ) : (
           <div className="oa-card oa-empty">
@@ -461,11 +616,15 @@ export function Installs() {
               <TableHeader>
                 <TableRow>
                   <SortHead s={SORTS[0]} sort={sort} set={setSort} />
-                  <SortHead s={SORTS[1]} sort={sort} set={setSort} />
                   <TableHead>Tier</TableHead>
-                  <TableHead>Sign-in</TableHead>
+                  <TableHead>Use case</TableHead>
+                  <TableHead>Primary role</TableHead>
+                  <TableHead>Size</TableHead>
+                  <TableHead>Updated</TableHead>
                   <TableHead>State</TableHead>
                   <TableHead>Health</TableHead>
+                  <SortHead s={SORTS[1]} sort={sort} set={setSort} />
+                  <TableHead>Sign-in</TableHead>
                   <SortHead s={SORTS[2]} sort={sort} set={setSort} />
                   <SortHead s={SORTS[3]} sort={sort} set={setSort} />
                   <SortHead s={SORTS[4]} sort={sort} set={setSort} />
@@ -483,26 +642,97 @@ export function Installs() {
                   const lastActive = fmtRelShort(i.telemetry?.lastActiveAt);
                   const creators = i.telemetry?.creators30d;
                   const storage = i.telemetry?.storageBytes;
+                  const hasTelemetry =
+                    lastActive != null || creators != null || storage != null;
+                  const tierLabel = tierText(i);
+                  const effectiveTier = i.billingTier ?? i.tier;
+                  const tierIsTeam =
+                    effectiveTier === "team" || effectiveTier === "business";
+                  const profile = i.onboardingProfile;
                   return (
-                    <TableRow key={i.id}>
-                      <TableCell>
+                    <TableRow
+                      key={i.id}
+                      className={hasTelemetry ? "oa-has-telemetry" : undefined}
+                    >
+                      <TableCell className="oa-col-install">
                         <Link to="/installs/$id" params={{ id: i.id }}>
                           {i.slug}
                         </Link>
                         <span className="oa-mut">{i.appHost}</span>
                       </TableCell>
-                      <TableCell className={i.version ? "oa-mono" : undefined}>
-                        {i.version ?? <span className="oa-note">–</span>}
+                      <TableCell className="oa-col-tier">
+                        {tierLabel ? (
+                          <span
+                            className={`oa-tier-pill${tierIsTeam ? " is-team" : ""}`}
+                          >
+                            {tierLabel}
+                          </span>
+                        ) : (
+                          <span className="oa-note">–</span>
+                        )}
                       </TableCell>
-                      <TableCell>
-                        {tierText(i) ?? <span className="oa-note">–</span>}
+                      <TableCell
+                        className="oa-col-usecase"
+                        data-label="Use case"
+                      >
+                        {profile?.useCase ? (
+                          <span className="oa-meta-text">
+                            {ONBOARDING_USE_CASE_LABELS[profile.useCase]}
+                          </span>
+                        ) : (
+                          <span className="oa-not-set">
+                            {ONBOARDING_NOT_SET_LABEL}
+                          </span>
+                        )}
                       </TableCell>
-                      <TableCell>
-                        {i.auth.providers.map(providerLabel).join(" · ")}
-                        {i.auth.domainCount > 0 &&
-                          ` · ${i.auth.domainCount} ${i.auth.domainCount === 1 ? "domain" : "domains"}`}
+                      <TableCell
+                        className="oa-col-role"
+                        data-label="Primary role"
+                      >
+                        {profile?.primaryRole ? (
+                          <span className="oa-pill">
+                            {
+                              ONBOARDING_PRIMARY_ROLE_LABELS[
+                                profile.primaryRole
+                              ]
+                            }
+                          </span>
+                        ) : (
+                          <span className="oa-not-set">
+                            {ONBOARDING_NOT_SET_LABEL}
+                          </span>
+                        )}
                       </TableCell>
-                      <TableCell data-testid="state">
+                      <TableCell className="oa-col-size" data-label="Size">
+                        {profile?.companySize ? (
+                          <span className="oa-mono oa-profile-size">
+                            {
+                              ONBOARDING_COMPANY_SIZE_LABELS[
+                                profile.companySize
+                              ]
+                            }
+                          </span>
+                        ) : (
+                          <span className="oa-not-set">
+                            {ONBOARDING_NOT_SET_LABEL}
+                          </span>
+                        )}
+                      </TableCell>
+                      <TableCell
+                        className="oa-col-updated"
+                        data-label="Updated"
+                      >
+                        {hasRecordedOnboardingProfile(profile) ? (
+                          <span className="oa-profile-updated">
+                            {fmtProfileDate(profile.updatedAt)}
+                          </span>
+                        ) : (
+                          <span className="oa-not-set">
+                            {ONBOARDING_NOT_SET_LABEL}
+                          </span>
+                        )}
+                      </TableCell>
+                      <TableCell className="oa-col-state" data-testid="state">
                         <StateCell
                           i={i}
                           job={
@@ -529,7 +759,7 @@ export function Installs() {
                             </span>
                           ))}
                       </TableCell>
-                      <TableCell>
+                      <TableCell className="oa-col-health">
                         {i.state === "provisioning" ||
                         i.state === "failed" ||
                         i.state === "deleting" ||
@@ -544,14 +774,24 @@ export function Installs() {
                           </span>
                         )}
                       </TableCell>
-                      <TableCell>
+                      <TableCell
+                        className={`oa-col-release${i.version ? " oa-mono" : ""}`}
+                      >
+                        {i.version ?? <span className="oa-note">–</span>}
+                      </TableCell>
+                      <TableCell className="oa-col-signin">
+                        {i.auth.providers.map(providerLabel).join(" · ")}
+                        {i.auth.domainCount > 0 &&
+                          ` · ${i.auth.domainCount} ${i.auth.domainCount === 1 ? "domain" : "domains"}`}
+                      </TableCell>
+                      <TableCell className="oa-col-active">
                         {lastActive ?? (
                           <span className="oa-note" title={unavailTitle}>
                             –
                           </span>
                         )}
                       </TableCell>
-                      <TableCell className="num">
+                      <TableCell className="oa-col-creators num">
                         {creators != null ? (
                           fmtInt(creators)
                         ) : (
@@ -560,7 +800,7 @@ export function Installs() {
                           </span>
                         )}
                       </TableCell>
-                      <TableCell className="num">
+                      <TableCell className="oa-col-storage num">
                         {storage != null ? (
                           fmtBytes(storage)
                         ) : (
@@ -569,7 +809,7 @@ export function Installs() {
                           </span>
                         )}
                       </TableCell>
-                      <TableCell className="oa-note">
+                      <TableCell className="oa-col-created oa-note">
                         {fmtDay(i.createdAt)}
                       </TableCell>
                     </TableRow>

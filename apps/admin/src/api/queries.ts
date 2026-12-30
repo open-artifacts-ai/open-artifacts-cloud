@@ -1,3 +1,8 @@
+import type {
+  OnboardingCompanySizeFilter,
+  OnboardingPrimaryRoleFilter,
+  OnboardingUseCaseFilter,
+} from "@oa/provision/onboarding-profile";
 import type { InstallState } from "@oa/provisioning-contract";
 import { keepPreviousData, queryOptions } from "@tanstack/react-query";
 import { api } from "./client";
@@ -14,6 +19,9 @@ export const installsQuery = (o: {
   cursor?: string;
   state?: InstallState;
   q?: string;
+  use_case?: OnboardingUseCaseFilter;
+  primary_role?: OnboardingPrimaryRoleFilter;
+  company_size?: OnboardingCompanySizeFilter;
 }) =>
   queryOptions({
     queryKey: ["installs", o],

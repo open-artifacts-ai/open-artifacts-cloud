@@ -1,4 +1,9 @@
 import {
+  ONBOARDING_COMPANY_SIZES,
+  ONBOARDING_PRIMARY_ROLES,
+  ONBOARDING_USE_CASES,
+} from "@oa/provision/onboarding-profile";
+import {
   type Accepted,
   type AuditEntry,
   InstallDetailSchema,
@@ -30,8 +35,16 @@ const FleetTelemetrySchema = z.object({
   creators30d: z.number().nullable(),
   storageBytes: z.number().nullable(),
 });
+// Optional workspace owner Screen 2 onboarding profile on R2 and R3 (cloud #1192).
+export const OnboardingProfileSchema = z.object({
+  useCase: z.enum(ONBOARDING_USE_CASES).nullable(),
+  primaryRole: z.enum(ONBOARDING_PRIMARY_ROLES).nullable(),
+  companySize: z.enum(ONBOARDING_COMPANY_SIZES).nullable(),
+  updatedAt: z.number(),
+});
 const adminInstallSummary = InstallSummarySchema.extend({
   telemetry: FleetTelemetrySchema.optional(),
+  onboardingProfile: OnboardingProfileSchema.optional(),
 });
 const adminInstallPage = PageSchema(adminInstallSummary);
 export type AdminInstallSummary = z.infer<typeof adminInstallSummary>;
@@ -39,6 +52,7 @@ export type AdminInstallSummary = z.infer<typeof adminInstallSummary>;
 // dedicated and keep the original set of per-install operations.
 const adminInstall = InstallDetailSchema.extend({
   topology: z.enum(["shared", "dedicated"]).optional(),
+  onboardingProfile: OnboardingProfileSchema.optional(),
 });
 /** The 2xx body of each route (parsed with the route's schema). */
 export interface Results {
