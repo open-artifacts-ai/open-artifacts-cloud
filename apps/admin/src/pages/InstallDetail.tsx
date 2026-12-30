@@ -56,6 +56,7 @@ import {
   tierText,
   visibleSteps,
 } from "../components/labels";
+import { OnboardingProfileCard } from "../components/onboardingProfile";
 import {
   aheadOfPlatform,
   aheadReason,
@@ -618,13 +619,14 @@ export function InstallDetail({ id }: { id: string }) {
     if (serverCooldown > 0) setCooldownLeft(serverCooldown);
   }, [telemetry.data?.refreshCooldownSeconds]);
 
+  const hasCooldown = cooldownLeft > 0;
   useEffect(() => {
-    if (cooldownLeft <= 0) return;
+    if (!hasCooldown) return;
     const timer = setInterval(() => {
       setCooldownLeft((c) => (c <= 1 ? 0 : c - 1));
     }, 1000);
     return () => clearInterval(timer);
-  }, [cooldownLeft > 0]);
+  }, [hasCooldown]);
 
   const refresh = useMutation({
     mutationFn: () => refreshInstallTelemetry(id),
@@ -894,6 +896,7 @@ export function InstallDetail({ id }: { id: string }) {
               </div>
             </dl>
           </section>
+          <OnboardingProfileCard profile={i.onboardingProfile} />
           <h2>Recent jobs</h2>
           {jobs.data && jobs.data.items.length === 0 ? (
             <div className="oa-card oa-empty">

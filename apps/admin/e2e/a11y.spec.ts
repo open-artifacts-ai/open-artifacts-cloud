@@ -11,7 +11,10 @@ const AXE = createRequire(import.meta.url).resolve("axe-core/axe.min.js", {
 
 const ROUTES = [
   "/installs",
+  "/installs?use_case=team_docs&primary_role=engineering",
+  "/installs?use_case=client_deliverables&company_size=200_plus",
   `/installs/${FIXTURE_IDS.leo}`,
+  `/installs/${FIXTURE_IDS.broken}`,
   `/jobs/${FIXTURE_IDS.jobLeo}`,
   "/installs/new",
   "/installs/new?mock=test-admin",

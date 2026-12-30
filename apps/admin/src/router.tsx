@@ -1,3 +1,8 @@
+import type {
+  OnboardingCompanySizeFilter,
+  OnboardingPrimaryRoleFilter,
+  OnboardingUseCaseFilter,
+} from "@oa/provision/onboarding-profile";
 import {
   createRootRoute,
   createRoute,
@@ -9,6 +14,11 @@ import {
   useParams,
   useSearch,
 } from "@tanstack/react-router";
+import {
+  parseCompanySizeFilter,
+  parsePrimaryRoleFilter,
+  parseUseCaseFilter,
+} from "./components/onboardingProfile";
 import { canCall, useMe } from "./hooks/useEnv";
 import { Shell } from "./layout/Shell";
 import { Audit } from "./pages/Audit";
@@ -89,9 +99,24 @@ const routeTree = root.addChildren([
     createRoute({
       getParentRoute: () => shell,
       path: "/installs",
-      validateSearch: (s: Record<string, unknown>): { state?: StateFilter } => {
+      validateSearch: (
+        s: Record<string, unknown>,
+      ): {
+        state?: StateFilter;
+        use_case?: OnboardingUseCaseFilter;
+        primary_role?: OnboardingPrimaryRoleFilter;
+        company_size?: OnboardingCompanySizeFilter;
+      } => {
         const state = parseStateFilter(s.state);
-        return state ? { state } : {};
+        const use_case = parseUseCaseFilter(s.use_case);
+        const primary_role = parsePrimaryRoleFilter(s.primary_role);
+        const company_size = parseCompanySizeFilter(s.company_size);
+        return {
+          ...(state ? { state } : {}),
+          ...(use_case ? { use_case } : {}),
+          ...(primary_role ? { primary_role } : {}),
+          ...(company_size ? { company_size } : {}),
+        };
       },
       component: Installs,
     }),
