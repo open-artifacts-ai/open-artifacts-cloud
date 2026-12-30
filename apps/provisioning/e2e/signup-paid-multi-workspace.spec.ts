@@ -900,6 +900,9 @@ test("Desktop OAuth launch (#desktop=...) is unaffected when paidMultiWorkspace 
   page,
 }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
+  await page.addInitScript(() => {
+    sessionStorage.setItem("oa-signup-desktop-opened:acme", "1");
+  });
   const nonce = "A".repeat(32);
   const challenge = "B".repeat(43);
   const violations = await mount(page, {

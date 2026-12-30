@@ -1118,7 +1118,7 @@ const desktopPath = `/#desktop=${nonce}.${challenge}`;
 const silent =
   "https://acme.open-artifacts.app/auth/login/google?silent=ticket&next=%2F";
 
-test("Desktop alone waits for an explicit return and binds the PKCE callback to the ready workspace", async ({
+test("Desktop auto-opens once when workspace becomes ready and binds the PKCE callback", async ({
   page,
 }) => {
   await page.clock.install();
@@ -1129,17 +1129,14 @@ test("Desktop alone waits for an explicit return and binds the PKCE callback to 
     path: desktopPath,
     signup: () => creating(stage),
   });
-  await expect(page.getByText("Creating your workspace")).toBeVisible();
-  expect(page.url()).toBe(`${ORIGIN}/`);
-  stage = "ready";
-  await tick(page);
-  await expect(page.getByText("Your workspace is ready")).toBeVisible();
-  await page.clock.runFor(5000);
-  expect(hits).toEqual([]);
   await page.route(`${ORIGIN}/auth/open`, (route) =>
     route.fulfill({ json: { url: silent, silent: true } }),
   );
-  await page.getByText("Open in Open Artifacts Desktop").click();
+  await expect(page.getByText("Creating your workspace")).toBeVisible();
+  expect(page.url()).toBe(`${ORIGIN}/`);
+  expect(hits).toEqual([]);
+  stage = "ready";
+  await tick(page);
   await page.waitForURL("https://acme.open-artifacts.app/auth/login/google?**");
   const login = new URL(page.url());
   expect(login.searchParams.get("silent")).toBe("ticket");
@@ -1157,6 +1154,58 @@ test("Desktop alone waits for an explicit return and binds the PKCE callback to 
   expect(violations).toEqual([]);
 });
 
+test("Desktop auto-open sessionStorage guard prevents reload/failure loops and keeps manual retry working", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const hits = await instance(page);
+  let stage = "creating";
+  let openCalls = 0;
+  let silentOk = false;
+  await mount(page, {
+    me: true,
+    path: desktopPath,
+    signup: () => creating(stage),
+  });
+  await page.route(`${ORIGIN}/auth/open`, (route) => {
+    openCalls++;
+    return route.fulfill({
+      json: { url: silent, silent: silentOk },
+    });
+  });
+  await expect(page.getByText("Creating your workspace")).toBeVisible();
+  // Transition to ready with failing silent handoff: tries once, falls back to viewDesktop(true), never loops.
+  stage = "ready";
+  await tick(page);
+  await expect(
+    page.getByRole("heading", { name: "Didn’t open?" }),
+  ).toBeVisible();
+  await expect(page.getByText(/Choose Open when/)).toBeVisible();
+  expect(openCalls).toBe(1);
+  expect(hits).toEqual([]);
+  expect(
+    await page.evaluate(() =>
+      sessionStorage.getItem("oa-signup-desktop-opened:acme"),
+    ),
+  ).toBe("1");
+
+  // Reloading in the same tab session does not re-trigger auto-open and keeps all ready controls intact.
+  silentOk = true;
+  await page.reload();
+  await expect(page.getByText("Your workspace is ready")).toBeVisible();
+  await expect(page.getByText("Open in Open Artifacts Desktop")).toBeVisible();
+  await expect(page.getByText("Continue in browser")).toBeVisible();
+  await expect(page.getByText("Didn’t open?")).toBeVisible();
+  expect(openCalls).toBe(1);
+  expect(hits).toEqual([]);
+
+  // Manual click on Open in Open Artifacts Desktop still retries and navigates.
+  await page.getByText("Open in Open Artifacts Desktop").click();
+  await page.waitForURL("https://acme.open-artifacts.app/auth/login/google?**");
+  expect(openCalls).toBe(2);
+  expect(hits).toHaveLength(1);
+});
+
 test("Desktop intent survives Google once and Continue in browser uses the normal handoff", async ({
   page,
 }) => {
@@ -1168,8 +1217,9 @@ test("Desktop intent survives Google once and Continue in browser uses the norma
   await page.getByText("Continue with Google").click();
   await page.waitForURL(`${ORIGIN}/auth/start`);
   await mount(page, { me: true, stage: "ready" });
-  await expect(page.getByText("Your workspace is ready")).toBeVisible();
+  await expect(page.getByText(/Choose Open when/)).toBeVisible();
   await page.reload();
+  await expect(page.getByText("Your workspace is ready")).toBeVisible();
   await page.getByText("Didn’t open?").click();
   await expect(page.getByText(/Choose Open when/)).toBeVisible();
   expect(
@@ -1194,6 +1244,9 @@ test("malformed Desktop parameters preserve ordinary automatic web signup", asyn
 test("a mismatched ticket destination cannot receive the Desktop challenge", async ({
   page,
 }) => {
+  await page.addInitScript(() => {
+    sessionStorage.setItem("oa-signup-desktop-opened:acme", "1");
+  });
   await mount(page, { me: true, stage: "ready", path: desktopPath });
   await page.route(`${ORIGIN}/auth/open`, (route) =>
     route.fulfill({
@@ -1227,6 +1280,9 @@ test("Desktop ready expires after 30 minutes and keeps only the working browser 
   page,
 }) => {
   await page.clock.install();
+  await page.addInitScript(() => {
+    sessionStorage.setItem("oa-signup-desktop-opened:acme", "1");
+  });
   const hits = await instance(page);
   await mount(page, { me: true, stage: "ready", path: desktopPath });
   await expect(page.getByText("Your workspace is ready")).toBeVisible();
@@ -1239,10 +1295,40 @@ test("Desktop ready expires after 30 minutes and keeps only the working browser 
   await page.waitForURL(HANDOFF);
 });
 
+test("expired Desktop ready state does not auto-invoke openDesktop", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let stage = "creating";
+  const attempts: string[] = [];
+  await mount(page, {
+    me: true,
+    path: desktopPath,
+    signup: () => creating(stage),
+  });
+  page.on("request", (req) => {
+    if (req.url() === `${ORIGIN}/auth/open`) attempts.push(req.url());
+  });
+  await expect(page.getByText("Creating your workspace")).toBeVisible();
+  await page.clock.setSystemTime(
+    new Date(
+      await page.evaluate(() => history.state.desktop.start + 30 * 60_000),
+    ),
+  );
+  stage = "ready";
+  await tick(page);
+  await expectExpiredDesktop(page);
+  expect(attempts).toEqual([]);
+  expect(page.url()).toBe(`${ORIGIN}/`);
+});
+
 test("a click after expiry cannot start Desktop authorization even if the timer is delayed", async ({
   page,
 }) => {
   await page.clock.install();
+  await page.addInitScript(() => {
+    sessionStorage.setItem("oa-signup-desktop-opened:acme", "1");
+  });
   await mount(page, { me: true, stage: "ready", path: desktopPath });
   const open = page.getByText("Open in Open Artifacts Desktop");
   await expect(open).toBeVisible();
@@ -1266,6 +1352,9 @@ test("a Desktop ticket arriving after expiry cannot start authorization", async 
   page,
 }) => {
   await page.clock.install();
+  await page.addInitScript(() => {
+    sessionStorage.setItem("oa-signup-desktop-opened:acme", "1");
+  });
   await mount(page, { me: true, stage: "ready", path: desktopPath });
   await page.route(`${ORIGIN}/auth/open`, async (route) => {
     await page.clock.setSystemTime(
@@ -1287,6 +1376,11 @@ for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
       const slug = "w".repeat(32);
       if (stage === "expired") await page.clock.install();
+      if (stage !== "creating") {
+        await page.addInitScript((s) => {
+          sessionStorage.setItem(`oa-signup-desktop-opened:${s}`, "1");
+        }, slug);
+      }
       await mount(page, {
         me: true,
         stage: stage === "expired" ? "ready" : stage,

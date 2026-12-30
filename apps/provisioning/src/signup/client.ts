@@ -1424,6 +1424,15 @@ export const CLIENT_JS = String.raw`(function () {
       if (!expired && !help) body.push(h("button", { class: "lk small aside", onclick: function () { viewDesktop(true); } }, ["Didn’t open?"]));
     }
     shell(h("div", { class: "webcase" }, [h("div", { class: "panel", "aria-live": "polite" }, body)]));
+    if (g.stage === "ready" && !expired && !help && !S.openStarted) {
+      S.openStarted = true;
+      var desktopOpenedKey = "oa-signup-desktop-opened:" + g.slug, desktopSeen = false;
+      try { desktopSeen = !!window.sessionStorage.getItem(desktopOpenedKey); } catch (e) { desktopSeen = false; }
+      if (!desktopSeen) {
+        try { window.sessionStorage.setItem(desktopOpenedKey, "1"); } catch (e) { /* no storage: still once per page view */ }
+        openDesktop();
+      }
+    }
   }
 
   function viewSetup() {
