@@ -46,6 +46,8 @@ import {
   tierText,
 } from "../components/labels";
 import {
+  fmtProfileDate,
+  hasRecordedOnboardingProfile,
   ONBOARDING_COMPANY_SIZE_LABELS,
   ONBOARDING_COMPANY_SIZES,
   ONBOARDING_FILTER_UNSET,
@@ -618,6 +620,7 @@ export function Installs() {
                   <TableHead>Use case</TableHead>
                   <TableHead>Primary role</TableHead>
                   <TableHead>Size</TableHead>
+                  <TableHead>Updated</TableHead>
                   <TableHead>State</TableHead>
                   <TableHead>Health</TableHead>
                   <SortHead s={SORTS[1]} sort={sort} set={setSort} />
@@ -639,13 +642,18 @@ export function Installs() {
                   const lastActive = fmtRelShort(i.telemetry?.lastActiveAt);
                   const creators = i.telemetry?.creators30d;
                   const storage = i.telemetry?.storageBytes;
+                  const hasTelemetry =
+                    lastActive != null || creators != null || storage != null;
                   const tierLabel = tierText(i);
                   const effectiveTier = i.billingTier ?? i.tier;
                   const tierIsTeam =
                     effectiveTier === "team" || effectiveTier === "business";
                   const profile = i.onboardingProfile;
                   return (
-                    <TableRow key={i.id}>
+                    <TableRow
+                      key={i.id}
+                      className={hasTelemetry ? "oa-has-telemetry" : undefined}
+                    >
                       <TableCell className="oa-col-install">
                         <Link to="/installs/$id" params={{ id: i.id }}>
                           {i.slug}
@@ -703,6 +711,20 @@ export function Installs() {
                                 profile.companySize
                               ]
                             }
+                          </span>
+                        ) : (
+                          <span className="oa-not-set">
+                            {ONBOARDING_NOT_SET_LABEL}
+                          </span>
+                        )}
+                      </TableCell>
+                      <TableCell
+                        className="oa-col-updated"
+                        data-label="Updated"
+                      >
+                        {hasRecordedOnboardingProfile(profile) ? (
+                          <span className="oa-profile-updated">
+                            {fmtProfileDate(profile.updatedAt)}
                           </span>
                         ) : (
                           <span className="oa-not-set">

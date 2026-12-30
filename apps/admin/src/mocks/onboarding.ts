@@ -178,7 +178,19 @@ export function wrapProvisioningMockWithOnboarding(
         const enriched = body.items
           .map((item) => {
             const op = profiles[item.id];
-            return op ? { ...item, onboardingProfile: op } : item;
+            const telemetry =
+              item.telemetry === undefined && item.id === FIXTURE_IDS.leo
+                ? {
+                    lastActiveAt: Date.now() - 12 * 60_000,
+                    creators30d: 18,
+                    storageBytes: 3_900_000_000,
+                  }
+                : undefined;
+            return {
+              ...item,
+              ...(telemetry ? { telemetry } : {}),
+              ...(op ? { onboardingProfile: op } : {}),
+            };
           })
           .filter((item) =>
             matchesOnboardingFilter(

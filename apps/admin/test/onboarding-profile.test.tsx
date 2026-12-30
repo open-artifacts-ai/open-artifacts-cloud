@@ -195,16 +195,40 @@ describe("InstallDetail Overview Onboarding profile card (cloud #1192)", () => {
 });
 
 describe("Installs list onboarding profile columns & filters (cloud #1192)", () => {
-  it("renders completed, partial, and Not set profiles from the default mock fleet", async () => {
+  it("renders completed, partial, and Not set profiles, Updated vs Created, and telemetry from the default mock fleet", async () => {
     renderApp("/installs");
     const leoRow = (await screen.findByRole("link", { name: "leo" })).closest(
       "tr",
     ) as HTMLElement;
+
+    // Desktop table headers place Updated right after Size and keep Created at the far right.
+    const headers = screen
+      .getAllByRole("columnheader")
+      .map((h) => h.textContent?.replace(/\s+/g, " ").trim());
+    expect(headers.indexOf("Updated")).toBe(headers.indexOf("Size") + 1);
+    expect(headers.at(-1)).toBe("Created");
+
     expect(
       within(leoRow).getByText("Team docs & decisions"),
     ).toBeInTheDocument();
     expect(within(leoRow).getByText("Engineering")).toHaveClass("oa-pill");
     expect(within(leoRow).getByText("11-50")).toHaveClass("oa-profile-size");
+    const leoUpdated = leoRow.querySelector("td.oa-col-updated");
+    const leoCreated = leoRow.querySelector("td.oa-col-created");
+    expect(leoUpdated).toHaveTextContent("Dec 30, 2026");
+    expect(leoCreated).toHaveTextContent("Sep 21");
+    expect(leoUpdated?.textContent).not.toBe(leoCreated?.textContent);
+    expect(leoRow.querySelector("td.oa-col-health")).toHaveTextContent("OK");
+    expect(leoRow.querySelector("td.oa-col-release")).toHaveTextContent(
+      "1.42.0",
+    );
+    expect(leoRow.querySelector("td.oa-col-active")).toHaveTextContent(
+      /min ago|Just now/,
+    );
+    expect(leoRow.querySelector("td.oa-col-creators")).toHaveTextContent("18");
+    expect(leoRow.querySelector("td.oa-col-storage")).toHaveTextContent(
+      "3.9 GB",
+    );
 
     const acmeRow = screen
       .getByRole("link", { name: "acme" })
@@ -214,14 +238,86 @@ describe("Installs list onboarding profile columns & filters (cloud #1192)", () 
     ).toBeInTheDocument();
     expect(within(acmeRow).getByText("Research")).toHaveClass("oa-pill");
     expect(within(acmeRow).getAllByText("Not set")).toHaveLength(1);
+    expect(acmeRow.querySelector("td.oa-col-updated")).toHaveTextContent(
+      "Dec 29, 2026",
+    );
+    expect(acmeRow.querySelector("td.oa-col-created")).toHaveTextContent(
+      "Sep 21",
+    );
 
     const brokenRow = screen
       .getByRole("link", { name: "broken" })
       .closest("tr") as HTMLElement;
-    expect(within(brokenRow).getAllByText("Not set")).toHaveLength(3);
+    expect(within(brokenRow).getAllByText("Not set")).toHaveLength(4);
+    const brokenUpdated = brokenRow.querySelector(
+      "td.oa-col-updated .oa-not-set",
+    );
+    expect(brokenUpdated).toHaveTextContent("Not set");
+    expect(brokenRow.querySelector("td.oa-col-created")).toHaveTextContent(
+      "Sep 21",
+    );
 
     expect(screen.getByTestId("installs-count")).toHaveTextContent(
       "Showing 3 of 3 workspaces",
+    );
+  });
+
+  it("keeps Updated (onboardingProfile.updatedAt) distinct from Created (createdAt) and renders Not set for all-null profiles", async () => {
+    use(
+      http.get("*/api/v1/installs", () =>
+        json({
+          items: [
+            {
+              ...fixtureSummary({
+                id: "iupdated0001",
+                slug: "updated-later",
+                createdAt: Date.UTC(2026, 2, 10, 9, 0, 0),
+              }),
+              onboardingProfile: {
+                useCase: "product_engineering",
+                primaryRole: "founder_exec",
+                companySize: "51_200",
+                updatedAt: Date.UTC(2026, 11, 28, 16, 30, 0),
+              },
+            },
+            {
+              ...fixtureSummary({
+                id: "iallnull0002",
+                slug: "all-null-profile",
+                createdAt: Date.UTC(2026, 4, 5, 12, 0, 0),
+              }),
+              onboardingProfile: {
+                useCase: null,
+                primaryRole: null,
+                companySize: null,
+                updatedAt: Date.UTC(2026, 11, 1, 0, 0, 0),
+              },
+            },
+          ],
+          nextCursor: null,
+        }),
+      ),
+    );
+
+    renderApp("/installs");
+    const laterRow = (
+      await screen.findByRole("link", { name: "updated-later" })
+    ).closest("tr") as HTMLElement;
+    expect(laterRow.querySelector("td.oa-col-updated")).toHaveTextContent(
+      "Dec 28, 2026",
+    );
+    expect(laterRow.querySelector("td.oa-col-created")).toHaveTextContent(
+      "Mar 10",
+    );
+
+    const nullRow = screen
+      .getByRole("link", { name: "all-null-profile" })
+      .closest("tr") as HTMLElement;
+    expect(
+      nullRow.querySelector("td.oa-col-updated .oa-not-set"),
+    ).toHaveTextContent("Not set");
+    expect(nullRow.querySelector("td.oa-col-created")).toHaveTextContent(
+      "May 5",
     );
   });
 

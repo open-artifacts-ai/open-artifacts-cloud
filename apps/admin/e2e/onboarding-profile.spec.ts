@@ -38,9 +38,88 @@ for (const { width, height, theme } of VIEWPORTS) {
     await expect(acmeRow.getByText("Not set", { exact: true })).toBeVisible();
 
     const brokenRow = page.getByRole("row", { name: /broken/ });
-    await expect(brokenRow.getByText("Not set")).toHaveCount(3);
+    await expect(brokenRow.getByText("Not set")).toHaveCount(4);
 
-    // Verify zero horizontal overflow and every control/container/card stays within viewport bounds.
+    if (width >= 1000) {
+      // Desktop: Updated appears immediately after Size (distinct from Created at far right).
+      const headers = await page
+        .locator(".oa-installs thead th")
+        .evaluateAll((ths) =>
+          ths.map((th) => th.textContent?.replace(/\s+/g, " ").trim()),
+        );
+      expect(headers.indexOf("Updated")).toBe(headers.indexOf("Size") + 1);
+      expect(headers.at(-1)).toBe("Created");
+
+      await expect(leoRow.locator("td.oa-col-updated")).toHaveText(
+        "Dec 30, 2026",
+      );
+      await expect(leoRow.locator("td.oa-col-created")).toHaveText("Sep 21");
+      await expect(acmeRow.locator("td.oa-col-updated")).toHaveText(
+        "Dec 29, 2026",
+      );
+      await expect(acmeRow.locator("td.oa-col-created")).toHaveText("Sep 21");
+      await expect(brokenRow.locator("td.oa-col-updated")).toHaveText(
+        "Not set",
+      );
+      await expect(
+        brokenRow.locator("td.oa-col-updated .oa-not-set"),
+      ).toBeVisible();
+      await expect(brokenRow.locator("td.oa-col-created")).toHaveText("Sep 21");
+    } else {
+      // 390px mobile stacked cards preserve #1134 operational & populated telemetry alongside profile fields.
+      await expect(leoRow.locator("td.oa-col-health")).toBeVisible();
+      await expect(leoRow.locator("td.oa-col-health")).toHaveText("OK");
+      await expect(leoRow.locator("td.oa-col-release")).toBeVisible();
+      await expect(leoRow.locator("td.oa-col-release")).toHaveText("1.42.0");
+      await expect(leoRow.locator("td.oa-col-active")).toBeVisible();
+      await expect(leoRow.locator("td.oa-col-active")).toContainText(
+        /min ago|Just now/,
+      );
+      await expect(leoRow.locator("td.oa-col-creators")).toBeVisible();
+      await expect(leoRow.locator("td.oa-col-creators")).toHaveText("18");
+      await expect(leoRow.locator("td.oa-col-storage")).toBeVisible();
+      await expect(leoRow.locator("td.oa-col-storage")).toHaveText("3.9 GB");
+
+      // Telemetry sits together on its own row beneath State · Health · Release.
+      const leoRowLayout = await leoRow.evaluate((tr) => {
+        const box = (sel: string) =>
+          tr.querySelector(sel)?.getBoundingClientRect();
+        return {
+          health: box("td.oa-col-health"),
+          release: box("td.oa-col-release"),
+          active: box("td.oa-col-active"),
+          creators: box("td.oa-col-creators"),
+          storage: box("td.oa-col-storage"),
+        };
+      });
+      expect(leoRowLayout.active?.top).toBeGreaterThanOrEqual(
+        (leoRowLayout.health?.bottom ?? 0) - 1,
+      );
+      expect(
+        Math.abs(
+          (leoRowLayout.active?.top ?? 0) - (leoRowLayout.creators?.top ?? 0),
+        ),
+      ).toBeLessThanOrEqual(4);
+      expect(
+        Math.abs(
+          (leoRowLayout.active?.top ?? 0) - (leoRowLayout.storage?.top ?? 0),
+        ),
+      ).toBeLessThanOrEqual(4);
+
+      // Unpopulated telemetry stays cleanly hidden on mobile (#1134 parity).
+      await expect(acmeRow.locator("td.oa-col-health")).toBeVisible();
+      await expect(acmeRow.locator("td.oa-col-release")).toBeVisible();
+      await expect(acmeRow.locator("td.oa-col-active")).toBeHidden();
+      await expect(acmeRow.locator("td.oa-col-creators")).toBeHidden();
+      await expect(acmeRow.locator("td.oa-col-storage")).toBeHidden();
+
+      // Failed install hides dash health/release/telemetry cleanly on mobile.
+      await expect(brokenRow.locator("td.oa-col-health")).toBeHidden();
+      await expect(brokenRow.locator("td.oa-col-release")).toBeHidden();
+      await expect(brokenRow.locator("td.oa-col-active")).toBeHidden();
+    }
+
+    // Verify zero horizontal overflow and every control/container/card stays within viewport and card bounds.
     const assertWithinBounds = async () => {
       const report = await page.evaluate((vpWidth) => {
         const vw = document.documentElement.clientWidth;
@@ -58,6 +137,22 @@ for (const { width, height, theme } of VIEWPORTS) {
             violations.push(
               `${el.tagName}.${el.className}: left=${rect.left.toFixed(1)} right=${rect.right.toFixed(1)} vw=${vw}`,
             );
+          }
+        }
+        if (vpWidth <= 600) {
+          for (const card of document.querySelectorAll(
+            ".oa-installs tbody tr",
+          )) {
+            const cardRect = card.getBoundingClientRect();
+            for (const child of card.querySelectorAll("*")) {
+              const r = child.getBoundingClientRect();
+              if (r.width === 0 && r.height === 0) continue;
+              if (r.left < cardRect.left - 1 || r.right > cardRect.right + 1) {
+                violations.push(
+                  `card-child ${child.tagName}.${child.className}: left=${r.left.toFixed(1)} right=${r.right.toFixed(1)} card=[${cardRect.left.toFixed(1)},${cardRect.right.toFixed(1)}]`,
+                );
+              }
+            }
           }
         }
         return { overflow: sw - vw, violations };
