@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { cfClient, WorkflowStartError } from "../src/cf.js";
+import {
+  BodySizeLimitError,
+  CfError,
+  cfClient,
+  WorkflowStartError,
+} from "../src/cf.js";
 import { FakeCf } from "./fake-cf.js";
 
 const ACCT = "0123456789abcdef0123456789abcdef";
@@ -215,5 +220,241 @@ describe("cfClient.workflowCreateInstance", () => {
       },
     );
     expect(legacyRes.status).toBe(400);
+  });
+});
+
+function midBodyErrorResponse(
+  err: unknown = new DOMException(
+    "The operation was aborted due to timeout",
+    "TimeoutError",
+  ),
+  init: ResponseInit = { status: 200 },
+): Response {
+  let sentChunk = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (!sentChunk) {
+        sentChunk = true;
+        controller.enqueue(new TextEncoder().encode('{"partial":'));
+        return;
+      }
+      controller.error(err);
+    },
+  });
+  return new Response(body, init);
+}
+
+describe("cfClient body-read error handling and retries", () => {
+  it("retries GET JSON text when body read throws TimeoutError and succeeds on attempt 2", async () => {
+    let calls = 0;
+    const cf = mkClient(async () => {
+      calls++;
+      if (calls === 1) return midBodyErrorResponse();
+      return new Response(
+        JSON.stringify({
+          success: true,
+          result: { id: "tok-1", status: "active" },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const info = await cf.tokenVerify();
+    expect(info).toEqual({ id: "tok-1", status: "active" });
+    expect(calls).toBe(2);
+  });
+
+  it("retries GET binary with maxBytes when readCapped throws TimeoutError and succeeds on attempt 2", async () => {
+    let calls = 0;
+    const cf = mkClient(async () => {
+      calls++;
+      if (calls === 1) return midBodyErrorResponse();
+      return new Response(new TextEncoder().encode("ok-capped"), {
+        status: 200,
+        headers: { etag: '"etag-capped"' },
+      });
+    });
+
+    const obj = await cf.r2ObjectGet("oa-p-releases", "releases/floor.json", {
+      maxBytes: 1024,
+    });
+    expect(obj).not.toBeNull();
+    expect(new TextDecoder().decode(obj?.bytes)).toBe("ok-capped");
+    expect(obj?.etag).toBe("etag-capped");
+    expect(calls).toBe(2);
+  });
+
+  it("retries GET binary without maxBytes when arrayBuffer throws TimeoutError and succeeds on attempt 2", async () => {
+    let calls = 0;
+    const cf = mkClient(async () => {
+      calls++;
+      if (calls === 1) return midBodyErrorResponse();
+      return new Response(new TextEncoder().encode("ok-uncapped"), {
+        status: 200,
+        headers: { etag: '"etag-uncapped"' },
+      });
+    });
+
+    const obj = await cf.r2ObjectGet("oa-p-releases", "releases/floor.json");
+    expect(obj).not.toBeNull();
+    expect(new TextDecoder().decode(obj?.bytes)).toBe("ok-uncapped");
+    expect(obj?.etag).toBe("etag-uncapped");
+    expect(calls).toBe(2);
+  });
+
+  it("wraps 3x GET body-read TimeoutError as CfError(status === 0), never raw TimeoutError", async () => {
+    for (const run of [
+      (cf: ReturnType<typeof cfClient>) => cf.tokenVerify(),
+      (cf: ReturnType<typeof cfClient>) =>
+        cf.r2ObjectGet("oa-p-releases", "releases/floor.json", {
+          maxBytes: 1024,
+        }),
+      (cf: ReturnType<typeof cfClient>) =>
+        cf.r2ObjectGet("oa-p-releases", "releases/floor.json"),
+    ]) {
+      let calls = 0;
+      const cf = mkClient(async () => {
+        calls++;
+        return midBodyErrorResponse();
+      });
+
+      const err = await run(cf).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(calls).toBe(3);
+      expect(err).toBeInstanceOf(CfError);
+      expect((err as CfError).status).toBe(0);
+      expect((err as CfError).method).toBe("GET");
+      expect((err as CfError).cfMessage).toBe("network: TimeoutError");
+    }
+  });
+
+  it("rethrows readCapped oversized error immediately on attempt 1 without retrying or masking as CfError", async () => {
+    for (const mode of ["content-length", "streamed"] as const) {
+      let calls = 0;
+      let cancelled = false;
+      const cf = mkClient(async () => {
+        calls++;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("0123456789"));
+            controller.close();
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: mode === "content-length" ? { "content-length": "10" } : {},
+        });
+      });
+
+      const err = await cf
+        .r2ObjectGet("oa-p-releases", "releases/floor.json", { maxBytes: 4 })
+        .then(
+          () => null,
+          (e: unknown) => e,
+        );
+      expect(calls, mode).toBe(1);
+      expect(err, mode).toBeInstanceOf(BodySizeLimitError);
+      expect(err, mode).not.toBeInstanceOf(CfError);
+      expect((err as Error).message, mode).toMatch(
+        /over its size limit \(4 bytes\)/,
+      );
+      if (mode === "content-length") {
+        expect(cancelled, mode).toBe(true);
+      }
+    }
+  });
+
+  it("rethrows a CfError raised during body read immediately without retrying", async () => {
+    const original = new CfError("GET", "/custom", 413, "payload too large");
+    let calls = 0;
+    const cf = mkClient(async () => {
+      calls++;
+      return midBodyErrorResponse(original);
+    });
+
+    const err = await cf.tokenVerify().then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(calls).toBe(1);
+    expect(err).toBe(original);
+  });
+
+  it("rethrows caller init.signal.reason immediately on abort during body read without retrying", async () => {
+    const ac = new AbortController();
+    const reason = new Error("lease-expired");
+    let calls = 0;
+    const cf = mkClient(async () => {
+      calls++;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          ac.abort(reason);
+          controller.error(
+            new DOMException("The operation was aborted", "AbortError"),
+          );
+        },
+      });
+      return new Response(body, { status: 200 });
+    });
+
+    const err = await cf
+      .turnstileUpdateDomains(
+        { sitekey: "sk-1", name: "w-1", domains: ["a.example"] },
+        ["a.example", "b.example"],
+        { signal: ac.signal },
+      )
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+    expect(calls).toBe(1);
+    expect(err).toBe(reason);
+  });
+
+  it("does not retry a mutating POST with res.ok === true whose body read throws TimeoutError", async () => {
+    let calls = 0;
+    const cf = mkClient(async () => {
+      calls++;
+      return midBodyErrorResponse();
+    });
+
+    const err = await cf.d1Create("test-db").then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(calls).toBe(1);
+    expect(err).toBeInstanceOf(CfError);
+    expect((err as CfError).status).toBe(0);
+    expect((err as CfError).method).toBe("POST");
+    expect((err as CfError).cfMessage).toBe("network: TimeoutError");
+  });
+
+  it("retries a mutating POST when !res.ok and the error body read throws TimeoutError", async () => {
+    let calls = 0;
+    const cf = mkClient(async () => {
+      calls++;
+      if (calls === 1) {
+        return midBodyErrorResponse(
+          new DOMException(
+            "The operation was aborted due to timeout",
+            "TimeoutError",
+          ),
+          { status: 502 },
+        );
+      }
+      return new Response(
+        JSON.stringify({ success: true, result: { uuid: "db-uuid-1" } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const id = await cf.d1Create("test-db");
+    expect(id).toBe("db-uuid-1");
+    expect(calls).toBe(2);
   });
 });

@@ -336,31 +336,48 @@ type CallInit = {
   signal?: AbortSignal;
 };
 
+/** Thrown by {@link readCapped} when a response body exceeds its byte limit. */
+export class BodySizeLimitError extends Error {
+  override name = "BodySizeLimitError";
+  constructor(route: string, max: number) {
+    super(`R2 object ${route}: the body is over its size limit (${max} bytes)`);
+  }
+}
+
 /** The body, refused as soon as it passes `max` bytes (content-length or streamed). */
 export async function readCapped(
   res: Response,
   max: number,
   route: string,
 ): Promise<Uint8Array> {
-  const over = () =>
-    new Error(
-      `R2 object ${route}: the body is over its size limit (${max} bytes)`,
-    );
+  const over = () => new BodySizeLimitError(route, max);
   const len = res.headers.get("content-length");
-  if (len !== null && Number(len) > max) throw over();
+  if (len !== null && Number(len) > max) {
+    await res.body?.cancel().catch(() => {});
+    throw over();
+  }
   const reader = res.body?.getReader();
   if (!reader) return new Uint8Array();
   const chunks: Uint8Array[] = [];
   let n = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    n += value.length;
-    if (n > max) {
-      await reader.cancel();
-      throw over();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      n += value.length;
+      if (n > max) {
+        await reader.cancel().catch(() => {});
+        throw over();
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } catch (e) {
+    if (!(e instanceof BodySizeLimitError)) {
+      await reader.cancel().catch(() => {});
+    }
+    throw e;
+  } finally {
+    reader.releaseLock();
   }
   const out = new Uint8Array(n);
   let o = 0;
@@ -448,13 +465,29 @@ export function cfClient(o: {
         last = new CfError(method, route, 0, `network: ${(e as Error).name}`);
         continue;
       }
-      const bytes =
-        init.binary && res.ok
-          ? init.maxBytes !== undefined
-            ? await readCapped(res, init.maxBytes, route)
-            : new Uint8Array(await res.arrayBuffer())
-          : undefined;
-      const text = bytes ? "" : await res.text();
+      let bytes: Uint8Array | undefined;
+      let text: string;
+      try {
+        bytes =
+          init.binary && res.ok
+            ? init.maxBytes !== undefined
+              ? await readCapped(res, init.maxBytes, route)
+              : new Uint8Array(await res.arrayBuffer())
+            : undefined;
+        text = bytes ? "" : await res.text();
+      } catch (e) {
+        await res.body?.cancel().catch(() => {});
+        if (e instanceof CfError || e instanceof BodySizeLimitError) throw e;
+        if (init.signal?.aborted) throw init.signal.reason ?? e;
+        last = new CfError(
+          method,
+          route,
+          0,
+          `network: ${(e as Error)?.name || "Error"}`,
+        );
+        if (method === "GET" || method === "HEAD" || !res.ok) continue;
+        throw last;
+      }
       let parsed: unknown;
       try {
         parsed = bytes ? undefined : JSON.parse(text);
