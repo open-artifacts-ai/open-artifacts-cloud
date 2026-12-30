@@ -38,6 +38,7 @@ import {
 } from "./authz-common.js";
 import {
   type EmailCodeView,
+  type PickerRefusal,
   type PickerWorkspace,
   pageHeaders,
   pickerScriptHash,
@@ -67,6 +68,7 @@ import {
   origin,
   parseAuthorizeRequest,
 } from "./oauth.js";
+import { type PreflightResult, preflightWorkspaces } from "./preflight.js";
 import { randomCode, sendSigninCode } from "./signin-email.js";
 import {
   emailKey,
@@ -684,7 +686,13 @@ export async function googleCallback(
       params: parsed.params,
       r: parsed.r,
     },
-    { ...flow, method: "google" },
+    {
+      ...flow,
+      method: "google",
+      google_sub: id.sub,
+      google_hd: id.hd,
+      verified_at: now,
+    },
     email,
   );
 }
@@ -753,6 +761,11 @@ async function emailStart(c: Ctx): Promise<Response> {
   if (!(await allowed(env.RL_GW_SIGNIN, `signin:${clientIp(c.req)}`)))
     return tooManyPage(env);
   const now = nowOf(deps);
+  // Drop any prior non-email (e.g. verified Google) flow so "Use email code"
+  // from a Google picker cleanly replaces the prior flow row in D1 while
+  // preserving resend cooldown on an in-flight email code flow.
+  const prior = await loadFlow(env, c.req, now);
+  if (prior && prior.method !== "email") await dropFlow(env, c.req);
   const flow = await startFlow(c, { method: "email", email }, now);
   const job = sendCode(env, {
     flowId: flow.id,
@@ -879,6 +892,12 @@ async function emailVerify(c: Ctx): Promise<Response> {
 
 // --- The membership index ---------------------------------------------------------
 
+interface DiscoveredWorkspace {
+  workspace: WorkspaceInput;
+  /** Sign-in methods the membership index reports for this install. */
+  methods: ("google" | "email")[];
+}
+
 function toWorkspace(h: MemberHit): WorkspaceInput | null {
   if (
     !isInstallId(h.installId) ||
@@ -898,14 +917,15 @@ function toWorkspace(h: MemberHit): WorkspaceInput | null {
 }
 
 /**
- * The workspaces the index lists for this address that offer the way the
- * person signed in. Null when the index cannot be read.
+ * All active workspaces the membership index lists for this address, regardless
+ * of sign-in method (preflight checks admission per workspace so mismatched
+ * methods render with a clear reason and recovery CTA rather than disappearing).
+ * Null when the index cannot be read.
  */
 async function lookupWorkspaces(
   env: Env,
   email: string,
-  method: "google" | "email",
-): Promise<WorkspaceInput[] | null> {
+): Promise<DiscoveredWorkspace[] | null> {
   try {
     const hash = env.MEMBER_HASH
       ? await env.MEMBER_HASH.hashEmail(email)
@@ -918,18 +938,57 @@ async function lookupWorkspaces(
     );
     if (!Array.isArray(hits)) return null;
     const seen = new Set<string>();
-    const out: WorkspaceInput[] = [];
+    const out: DiscoveredWorkspace[] = [];
     for (const h of hits) {
-      if (!h || !Array.isArray(h.methods) || !h.methods.includes(method))
-        continue;
+      if (!h) continue;
       const w = toWorkspace(h);
       if (!w || seen.has(w.id)) continue;
       seen.add(w.id);
-      out.push(w);
+      const methods = Array.isArray(h.methods)
+        ? h.methods.filter(
+            (m): m is "google" | "email" => m === "google" || m === "email",
+          )
+        : [];
+      out.push({ workspace: w, methods });
     }
-    return out.sort((a, b) => a.slug.localeCompare(b.slug)).slice(0, MAX_WS);
+    return out
+      .sort((a, b) => a.workspace.slug.localeCompare(b.workspace.slug))
+      .slice(0, MAX_WS);
   } catch {
     return null;
+  }
+}
+
+function mapPreflightRefusal(
+  pf: Extract<PreflightResult, { status: "refused" }>,
+  method: "google" | "email",
+  hitMethods: readonly ("google" | "email")[],
+): PickerRefusal {
+  const wsMethods = pf.authProviders.length > 0 ? pf.authProviders : hitMethods;
+  switch (pf.reason) {
+    case "policy:tenant":
+      return { kind: "tenant", domains: pf.authDomains };
+    case "policy:identity_conflict":
+      return { kind: "identity_conflict" };
+    case "policy:needs_code":
+      return { kind: "needs_code" };
+    case "policy:method_not_offered":
+      if (method === "google" && wsMethods.includes("email"))
+        return { kind: "needs_code" };
+      if (method === "email" && wsMethods.includes("google"))
+        return { kind: "google_required" };
+      return { kind: "no_access" };
+    case "unavailable":
+      return { kind: "unavailable" };
+    case "cannot_connect":
+      return { kind: "cannot_connect" };
+    case "policy:invite_expired":
+      return { kind: "invite_expired" };
+    case "policy:outsider_off":
+      return { kind: "outsider_off" };
+    // Covers policy:no_access and any unrecognized refusal reasons.
+    default:
+      return { kind: "no_access" };
   }
 }
 
@@ -941,9 +1000,6 @@ const unreadable = (env: Env) =>
     "Looking up your workspaces failed. Start connecting again from Claude in a moment.",
   );
 
-const pickerRows = (ws: WorkspaceInput[]): PickerWorkspace[] =>
-  ws.map((w) => ({ id: w.id, name: w.slug, host: new URL(w.origin).host }));
-
 /** The picker for a verified flow (and a custom-domain error shown inside it). */
 export async function pickerResponse(
   c: Ctx,
@@ -952,14 +1008,53 @@ export async function pickerResponse(
   o: { status?: number; workspaceUrl?: string; problem?: UrlProblem } = {},
 ): Promise<Response> {
   const { env } = c;
-  const found = await lookupWorkspaces(
-    env,
-    email,
-    flow.method as "google" | "email",
-  );
+  const found = await lookupWorkspaces(env, email);
   if (!found) return unreadable(env);
+  const method = flow.method as "google" | "email";
+  const preflight = await preflightWorkspaces(
+    env,
+    found.map((d) => d.workspace.installId as string),
+    {
+      email,
+      method,
+      sub: method === "google" ? flow.google_sub : null,
+      hd: method === "google" ? flow.google_hd : null,
+    },
+    c.deps,
+  );
+  const eligible: PickerWorkspace[] = [];
+  const ineligible: PickerWorkspace[] = [];
+  for (const d of found) {
+    const w = d.workspace;
+    const pf = preflight.get(w.installId as string);
+    if (pf?.status === "ok") {
+      eligible.push({
+        id: w.id,
+        name: w.slug,
+        host: new URL(w.origin).host,
+        origin: w.origin,
+      });
+      continue;
+    }
+    if (pf?.status === "refused" && pf.reason === "not_member") {
+      // Stale membership index row: omit completely so removed workspaces never appear.
+      continue;
+    }
+    const refusal: PickerRefusal =
+      pf?.status === "refused"
+        ? mapPreflightRefusal(pf, method, d.methods)
+        : { kind: "unavailable" };
+    ineligible.push({
+      id: w.id,
+      name: w.slug,
+      host: new URL(w.origin).host,
+      origin: w.origin,
+      refusal,
+    });
+  }
   const f = await freshCsrf(env, c.params);
-  const multi = found.length > 1;
+  const multi =
+    eligible.length >= 2 || (eligible.length === 1 && ineligible.length >= 1);
   return htmlPage(
     c.r,
     renderPicker({
@@ -968,7 +1063,9 @@ export async function pickerResponse(
       hidden: carried(c.params),
       csrf: f.csrf,
       email,
-      workspaces: pickerRows(found),
+      method,
+      emailOffered: offered(env).email,
+      workspaces: [...eligible, ...ineligible],
       signupUrl: signupUrl(env),
       workspaceUrl: o.workspaceUrl,
       problem: o.problem,
@@ -990,8 +1087,9 @@ export interface HostedChoice {
 /**
  * What the person picked, checked again: a verified flow of this browser for
  * this exact request, and the submitted workspace ids intersected with the
- * index as it reads now (an id from the form is never trusted on its own).
- * `needSelection` is approve; the custom-domain step allows none.
+ * index as it reads now AND re-checked via admission preflight (an id from the
+ * form is never trusted on its own). `needSelection` is approve; the
+ * custom-domain step allows none.
  */
 export async function verifiedChoice(
   c: Ctx,
@@ -1020,13 +1118,15 @@ export async function verifiedChoice(
   } catch {
     return { ok: false, response: dead(env) };
   }
-  const found = await lookupWorkspaces(env, email, flow.method);
+  const found = await lookupWorkspaces(env, email);
   if (!found) return { ok: false, response: unreadable(env) };
   const sent = c.form.getAll("ws");
   if (sent.length > MAX_WS || sent.some((v) => !WS_ID.test(v)))
     return { ok: false, response: dead(env) };
   const pick = new Set(sent);
-  const workspaces = found.filter((w) => pick.has(w.id));
+  const workspaces = found
+    .filter((d) => pick.has(d.workspace.id))
+    .map((d) => d.workspace);
   const fail = (message: string) => ({
     ok: false as const,
     response: errorPage(env, 400, "Choose a workspace", message),
@@ -1047,6 +1147,28 @@ export async function verifiedChoice(
         "Choose one of the selected workspaces as the default, then try again.",
       );
   }
+  const proof: HostedProof = {
+    method: flow.method,
+    sub: flow.method === "google" ? flow.google_sub : null,
+    hd: flow.method === "google" ? flow.google_hd : null,
+  };
+  if (workspaces.length > 0) {
+    const pf = await preflightWorkspaces(
+      env,
+      workspaces.map((w) => w.installId as string),
+      { email, ...proof },
+      c.deps,
+    );
+    const allOk = workspaces.every(
+      (w) => pf.get(w.installId as string)?.status === "ok",
+    );
+    if (!allOk) {
+      return {
+        ok: false,
+        response: await pickerResponse(c, flow, email, { status: 400 }),
+      };
+    }
+  }
   return {
     ok: true,
     choice: {
@@ -1054,11 +1176,7 @@ export async function verifiedChoice(
       email,
       workspaces,
       defaultWorkspaceId,
-      proof: {
-        method: flow.method,
-        sub: flow.method === "google" ? flow.google_sub : null,
-        hd: flow.method === "google" ? flow.google_hd : null,
-      },
+      proof,
     },
   };
 }

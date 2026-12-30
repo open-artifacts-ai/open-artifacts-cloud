@@ -221,6 +221,7 @@ describe("PICKER_SCRIPT interactions (#1110)", () => {
     form.dispatch("change");
     expect(rows.every((r) => !r.radio.checked)).toBe(true);
     expect(ok.disabled).toBe(true);
+    expect(lbl.textContent).toBe("Approve 0 workspaces");
     expect(none.hidden).toBe(false);
     expect(hint.hidden).toBe(true);
 
@@ -229,8 +230,192 @@ describe("PICKER_SCRIPT interactions (#1110)", () => {
     form.dispatch("change");
     expect(rows[2].radio.checked).toBe(true);
     expect(ok.disabled).toBe(false);
-    expect(lbl.textContent).toBe("Approve");
+    expect(lbl.textContent).toBe("Approve 1 workspace");
     expect(none.hidden).toBe(true);
     expect(hint.hidden).toBe(false);
+  });
+});
+
+describe("renderPicker refusal and all-ineligible states (cloud #869)", () => {
+  const base = {
+    gatewayHost: "mcp.example.test",
+    client: { name: "Claude", redirectHost: "claude.ai" },
+    hidden: { client_id: "c1" },
+    csrf: "csrf-1",
+    email: "ada@example.com",
+    signupUrl: "https://signup.example.test/",
+  };
+
+  it("renders single ineligible with disabled Approve, no left icon column, and matching reason", () => {
+    const html = renderPicker({
+      ...base,
+      method: "google",
+      workspaces: [
+        {
+          id: "hosted:iaaaaaaaaaa1",
+          name: "Acme Corp",
+          host: "acme.open-artifacts.app",
+          refusal: { kind: "tenant", domains: ["acme.com"] },
+        },
+      ],
+    });
+    expect(html).toContain("Can't connect Claude to Acme Corp");
+    expect(html).toContain(
+      "Your current Google sign-in (<b>ada@example.com</b>) can't access this workspace.",
+    );
+    expect(html).toContain(
+      '<div class="ws-row is-unavailable single" aria-disabled="true">',
+    );
+    expect(html).not.toContain('class="ws-unavail-icon"');
+    expect(html).toContain(
+      '<span class="pill-unavail neutral">Domain restricted</span>',
+    );
+    expect(html).toContain(
+      "Only @acme.com emails can access this workspace with Google.",
+    );
+    expect(html).toContain(
+      '<button type="button" class="b pri btn primary" disabled>Approve</button>',
+    );
+    expect(html).not.toContain("<script>");
+  });
+
+  it("renders all-ineligible with Switch account primary, Cancel secondary, and foot-note-row", () => {
+    const html = renderPicker({
+      ...base,
+      method: "google",
+      emailOffered: true,
+      workspaces: [
+        {
+          id: "hosted:iaaaaaaaaaa1",
+          name: "Acme Corp",
+          host: "acme.open-artifacts.app",
+          refusal: { kind: "tenant", domains: ["acme.com", "acme.io"] },
+        },
+        {
+          id: "hosted:ibbbbbbbbbb2",
+          name: "Design Review",
+          host: "design.open-artifacts.app",
+          refusal: { kind: "needs_code" },
+        },
+      ],
+    });
+    expect(html).toContain("Your account can't connect to these workspaces");
+    expect(html).toContain(
+      "We found 2 workspaces for <b>ada@example.com</b>, but none accept your current Google sign-in.",
+    );
+    expect(html).toContain(
+      "Only @acme.com or @acme.io emails can access this workspace with Google.",
+    );
+    expect(html).toContain("Use email code");
+    expect(html).toContain('id="email-code-form"');
+    expect(html).toContain('<div class="stack-btns">');
+    expect(html).toContain('<p class="foot-note-row">');
+    expect(html).not.toContain("Create a workspace");
+    expect(html).not.toContain("<script>");
+  });
+
+  it("renders 1 eligible + 1 ineligible using the multi layout with Approve 1 workspace and PICKER_SCRIPT", () => {
+    const html = renderPicker({
+      ...base,
+      method: "email",
+      workspaces: [
+        {
+          id: "hosted:iaaaaaaaaaa1",
+          name: "Personal",
+          host: "personal.open-artifacts.app",
+        },
+        {
+          id: "hosted:ibbbbbbbbbb2",
+          name: "Ops",
+          host: "ops.open-artifacts.app",
+          refusal: { kind: "google_required" },
+        },
+      ],
+    });
+    expect(html).toContain("Choose which workspaces Claude can use");
+    expect(html).toContain("Approve 1 workspace");
+    expect(html).toContain("1 workspace can&#39;t use this email sign-in.");
+    expect(html).toContain('<span class="pill-unavail">Google required</span>');
+    expect(html).toContain("This workspace requires Google sign-in.");
+    expect(html).toContain(`<script>${PICKER_SCRIPT}</script>`);
+  });
+
+  it("falls back to Switch account for needs_code when emailOffered is false", () => {
+    const html = renderPicker({
+      ...base,
+      method: "google",
+      emailOffered: false,
+      workspaces: [
+        {
+          id: "hosted:iaaaaaaaaaa1",
+          name: "Design",
+          host: "design.open-artifacts.app",
+          refusal: { kind: "needs_code" },
+        },
+      ],
+    });
+    expect(html).toContain("Code required");
+    expect(html).toContain("Switch account");
+    expect(html).not.toContain("Use email code");
+    expect(html).not.toContain('id="email-code-form"');
+  });
+
+  it("omits CTA for cannot_connect, invite_expired, outsider_off, and no_access", () => {
+    const html = renderPicker({
+      ...base,
+      workspaces: [
+        {
+          id: "hosted:iaaaaaaaaaa1",
+          name: "One",
+          host: "one.test",
+          refusal: { kind: "cannot_connect" },
+        },
+        {
+          id: "hosted:ibbbbbbbbbb2",
+          name: "Two",
+          host: "two.test",
+          refusal: { kind: "invite_expired" },
+        },
+        {
+          id: "hosted:icccccccccc3",
+          name: "Three",
+          host: "three.test",
+          refusal: { kind: "outsider_off" },
+        },
+        {
+          id: "hosted:idddddddddd4",
+          name: "Four",
+          host: "four.test",
+          refusal: { kind: "no_access" },
+        },
+      ],
+    });
+    expect(html).toContain(
+      "Your role or workspace plan doesn&#39;t allow connecting apps.",
+    );
+    expect(html).toContain("Your invite to this workspace has expired.");
+    expect(html).toContain("External access is turned off for this workspace.");
+    expect(html).toContain("You don&#39;t have access to this workspace.");
+    expect(html).not.toContain('class="ws-cta-link"');
+  });
+
+  it("escapes malicious strings in refusal domains, host, client name, and workspace name", () => {
+    const xss = '"><script>alert(1)</script>';
+    const html = renderPicker({
+      ...base,
+      client: { name: xss, redirectHost: "claude.ai" },
+      workspaces: [
+        {
+          id: "hosted:iaaaaaaaaaa1",
+          name: xss,
+          host: "evil.test",
+          origin: "javascript:alert(1)",
+          refusal: { kind: "identity_conflict" },
+        },
+      ],
+    });
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).not.toContain("javascript:");
+    expect(html).toContain('href="https://evil.test"');
   });
 });

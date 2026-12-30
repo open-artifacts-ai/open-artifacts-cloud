@@ -12,7 +12,15 @@ import {
   verifyBrokerTicket,
 } from "@oa/auth-core";
 import { SCENE_SCRIPT } from "@oa/provision/auth-ui";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { CSRF_COOKIE } from "../src/authorize.js";
 import { FLOW_COOKIE, SIGNIN_COOKIE } from "../src/authz-common.js";
 import {
@@ -29,10 +37,17 @@ import {
   GOOGLE_CALLBACK_PATH,
 } from "../src/signin.js";
 import type { CodeEmail } from "../src/signin-email.js";
-import type { Deps } from "../src/upstream.js";
+import {
+  type Deps,
+  GATEWAY_ADMIT_CHECK_PATH,
+  type GateExports,
+  type GatewayPreflightProps,
+} from "../src/upstream.js";
 import { fakeWorkspace, WS, WS_ORIGIN } from "./fake-workspace.js";
 import {
   call,
+  type DispatchCall,
+  fakeDispatcher,
   makeEnv,
   ORIGIN,
   pkce,
@@ -122,7 +137,18 @@ const hit = (slug: keyof typeof INSTALLS, methods = ["google", "email"]) =>
     methods,
   }) satisfies MemberHit;
 
-function world(over: Partial<Env> = {}) {
+const TEST_GATES: GateExports = {
+  BrokerGate: ({ props }) =>
+    ({ gate: "broker", ...props }) as unknown as Fetcher,
+  BillingGate: ({ props }) =>
+    ({ gate: "billing", ...props }) as unknown as Fetcher,
+  OptoutGate: ({ props }) =>
+    ({ gate: "optout", ...props }) as unknown as Fetcher,
+  SharingGate: ({ props }) =>
+    ({ gate: "sharing", ...props }) as unknown as Fetcher,
+};
+
+function world(over: Partial<Env> = {}, depsOver: Partial<Deps> = {}) {
   const members = new Map<string, MemberHit[]>();
   const lookups: string[] = [];
   const mails: CodeEmail[] = [];
@@ -130,11 +156,23 @@ function world(over: Partial<Env> = {}) {
   const pending: Promise<unknown>[] = [];
   const clock = { now: NOW };
   let nextToken: () => Promise<string> = async () => mint({});
+  let preflightHandler: (
+    installId: string,
+    call: DispatchCall,
+  ) => Response | Promise<Response> = () => Response.json({ ok: true });
+  const dispatcher = fakeDispatcher((dc) => {
+    const props = dc.props as unknown as GatewayPreflightProps | undefined;
+    const wsId = props?.mcpGateway?.workspaceId ?? "";
+    const installId = wsId.startsWith("hosted:") ? wsId.slice(7) : "";
+    return preflightHandler(installId, dc);
+  });
   const env = makeEnv({
     APP_DOMAIN: APP,
     WELCOME_FROM: "sender@example.test",
     GATEWAY_BROKER_KEY: GATEWAY_KEY,
     MEMBER_HASH_KEY: HASH_KEY,
+    BILLING: {} as Fetcher,
+    DISPATCHER: dispatcher.ns,
     MEMBERS: {
       lookup: async (h1: string) => {
         lookups.push(h1);
@@ -155,11 +193,13 @@ function world(over: Partial<Env> = {}) {
     ...over,
   });
   const deps: Deps = {
+    gates: TEST_GATES,
     now: () => clock.now,
     waitUntil: (p) => {
       pending.push(p);
     },
     jwks,
+    ...depsOver,
   };
   return {
     env,
@@ -168,6 +208,16 @@ function world(over: Partial<Env> = {}) {
     mails,
     lookups,
     redeems,
+    preflightCalls: dispatcher.calls,
+    /** Sets the handler for POST /_gateway/admit-check calls. */
+    onPreflight(
+      fn: (
+        installId: string,
+        call: DispatchCall,
+      ) => Response | Promise<Response>,
+    ) {
+      preflightHandler = fn;
+    },
     /** Lists `hits` for `email`, as the index would. */
     async list(email: string, hits: MemberHit[]) {
       members.set(await memberHash1(HASH_KEY, email), hits);
@@ -1012,20 +1062,39 @@ describe("the picker", () => {
     expect(await rowsOf("grants")).toHaveLength(0);
   });
 
-  it("lists only installs that offer the way the person signed in", async () => {
+  it("preflights mismatched-method installs and shows them unavailable with recovery CTA", async () => {
     await w.list(ADA, [
       hit("acme", ["google"]),
       hit("beta", ["email"]),
       hit("cyan"),
     ]);
+    w.onPreflight((installId, dc) => {
+      const p = dc.props as unknown as GatewayPreflightProps;
+      if (installId === INSTALLS.acme && p.mcpGateway.method === "email")
+        return Response.json({
+          ok: false,
+          reason: "policy:method_not_offered",
+        });
+      if (installId === INSTALLS.beta && p.mcpGateway.method === "google")
+        return Response.json({
+          ok: false,
+          reason: "policy:method_not_offered",
+        });
+      return Response.json({ ok: true });
+    });
     const o = await open(w);
     const { html } = await emailSignIn(w, o);
     expect(html).toContain(`value="hosted:${INSTALLS.beta}"`);
     expect(html).toContain(`value="hosted:${INSTALLS.cyan}"`);
     expect(html).not.toContain(`value="hosted:${INSTALLS.acme}"`);
+    expect(html).toContain("Google required");
+    expect(html).toContain("This workspace requires Google sign-in.");
     const g = await googleSignIn(w, await open(w), {});
     expect(g.html).toContain(`value="hosted:${INSTALLS.acme}"`);
+    expect(g.html).toContain(`value="hosted:${INSTALLS.cyan}"`);
     expect(g.html).not.toContain(`value="hosted:${INSTALLS.beta}"`);
+    expect(g.html).toContain("Code required");
+    expect(g.html).toContain("Use email code");
   });
 
   it("an index that cannot be read is the error page, not an empty picker", async () => {
@@ -1360,7 +1429,11 @@ describe("a custom domain from the picker", () => {
 });
 
 describe("MEMBER_HASH RPC binding (cloud #867)", () => {
-  beforeEach(resetDbs);
+  beforeEach(async () => {
+    await resetDbs();
+    for (const [slug, id] of Object.entries(INSTALLS))
+      await seedInstall(id, slug);
+  });
 
   it("hashes member addresses through MEMBER_HASH without MEMBER_HASH_KEY", async () => {
     const hashed: string[] = [];
@@ -1410,5 +1483,481 @@ describe("MEMBER_HASH RPC binding (cloud #867)", () => {
     expect(verify.status).toBe(503);
     expect(html).toContain("We could not find your workspaces");
     expect(w.lookups).toEqual([]);
+  });
+});
+
+// --- Read-only admission preflight & refusal states (cloud #869) ----------------
+
+describe("workspace picker admission preflight (cloud #869)", () => {
+  const platformDb = (testEnv as unknown as { PLATFORM_DB: D1Database })
+    .PLATFORM_DB;
+
+  afterEach(() => vi.useRealTimers());
+
+  it("sends exact v1 preflight ctx.props with BILLING gate only (never LOGIN or Authorization) on dedicated installs", async () => {
+    const dedicatedChecks: string[] = [];
+    const customW = world({
+      LOGIN: {} as Fetcher,
+      TENANT_CONFIG: {
+        fetch: async (url: string) => {
+          dedicatedChecks.push(url);
+          return new Response(null, { status: 204 });
+        },
+      },
+    });
+    await customW.list(ADA, [hit("acme")]);
+    const o = await open(customW);
+    const g = await googleSignIn(customW, o, { hd: "acme.com" });
+    expect(g.back.status).toBe(200);
+    expect(dedicatedChecks).toEqual([
+      `https://config.internal/dedicated/${INSTALLS.acme}`,
+    ]);
+    expect(customW.preflightCalls).toHaveLength(1);
+    const dc = customW.preflightCalls[0] as DispatchCall;
+    expect(dc.method).toBe("POST");
+    expect(dc.url).toBe(`https://acme.${APP}${GATEWAY_ADMIT_CHECK_PATH}`);
+    expect(dc.headers.has("authorization")).toBe(false);
+    const p = dc.props as unknown as Record<string, unknown>;
+    expect(p.mcpGateway).toEqual({
+      v: 1,
+      mode: "preflight",
+      workspaceId: `hosted:${INSTALLS.acme}`,
+      email: ADA,
+      method: "google",
+      sub: SUB,
+      hd: "acme.com",
+    });
+    expect(p.BILLING).toEqual({
+      gate: "billing",
+      installId: INSTALLS.acme,
+      appHost: `acme.${APP}`,
+    });
+    expect(p).not.toHaveProperty("LOGIN");
+    expect(p).not.toHaveProperty("LOGIN_EDITABLE");
+    expect(Object.keys(p).sort()).toEqual(["BILLING", "mcpGateway"]);
+  });
+
+  it("supports shared topology installs via sharedWorker with TENANT + BILLING + mcpGateway preflight props", async () => {
+    const SHARED_ID = "ishared00001";
+    await seedInstall(SHARED_ID, "sharedws", "active", { topology: "shared" });
+    const sharedSeen: {
+      props: Record<string, unknown>;
+      url: string;
+      method: string;
+      authHeader: string | null;
+    }[] = [];
+    const customW = world({
+      LOGIN: {} as Fetcher,
+      TENANT_CONFIG: {
+        fetch: async (url: string) => {
+          if (url === `https://config.internal/workspaces/${SHARED_ID}`) {
+            return Response.json({
+              installId: SHARED_ID,
+              vars: {
+                APP_HOST: `sharedws.${APP}`,
+                CONTENT_HOST: `sharedws.open-artifacts-staging.page`,
+                SESSION_SECRET: "sec",
+                CONTENT_SIGNING_KEY: "key",
+                OWNER_EMAIL: "owner@example.com",
+              },
+            });
+          }
+          return new Response(null, { status: 404 });
+        },
+      },
+      SHARED_APP: {
+        forTenant: async (props: Record<string, unknown>) =>
+          ({
+            fetch: async (req: Request) => {
+              sharedSeen.push({
+                props,
+                url: req.url,
+                method: req.method,
+                authHeader: req.headers.get("authorization"),
+              });
+              return Response.json({ ok: true });
+            },
+          }) as unknown as Fetcher,
+      },
+    });
+    await customW.list(ADA, [
+      {
+        installId: SHARED_ID,
+        role: "member",
+        slug: "sharedws",
+        appHost: `sharedws.${APP}`,
+        methods: ["google", "email"],
+      },
+    ]);
+    const o = await open(customW);
+    const { verify, html } = await emailSignIn(customW, o);
+    expect(verify.status).toBe(200);
+    expect(html).toContain("Allow Claude to access sharedws?");
+    expect(sharedSeen).toHaveLength(1);
+    expect(sharedSeen[0]?.method).toBe("POST");
+    expect(sharedSeen[0]?.url).toBe(
+      `https://sharedws.${APP}${GATEWAY_ADMIT_CHECK_PATH}`,
+    );
+    expect(sharedSeen[0]?.authHeader).toBeNull();
+    expect(sharedSeen[0]?.props.mcpGateway).toEqual({
+      v: 1,
+      mode: "preflight",
+      workspaceId: `hosted:${SHARED_ID}`,
+      email: ADA,
+      method: "email",
+      sub: null,
+      hd: null,
+    });
+    expect(sharedSeen[0]?.props).toHaveProperty("BILLING");
+    expect(sharedSeen[0]?.props).toHaveProperty("TENANT");
+    expect(sharedSeen[0]?.props).not.toHaveProperty("LOGIN");
+    expect(sharedSeen[0]?.props).not.toHaveProperty("LOGIN_EDITABLE");
+  });
+
+  it("omits not_member workspaces completely (renders single eligible or zero workspaces)", async () => {
+    await w.list(ADA, [hit("acme"), hit("beta")]);
+    w.onPreflight((installId) =>
+      installId === INSTALLS.beta
+        ? Response.json({ ok: false, reason: "not_member" })
+        : Response.json({ ok: true }),
+    );
+    const o = await open(w);
+    const { html } = await emailSignIn(w, o);
+    expect(html).toContain("Allow Claude to access acme?");
+    expect(html).not.toContain("beta");
+
+    // When every listed workspace returns not_member, render "No workspaces found".
+    w.onPreflight(() => Response.json({ ok: false, reason: "not_member" }));
+    const o2 = await open(w, new Browser(w));
+    const g = await googleSignIn(w, o2);
+    expect(g.html).toContain("No workspaces found");
+    expect(g.html).toContain("Create a workspace");
+  });
+
+  it("formats policy:tenant copy for 1, 2, 3, and 0 AUTH_DOMAINS in Google and email modes", async () => {
+    const cases: [string | null, string][] = [
+      [
+        '{"AUTH_DOMAINS":"@Acme.COM"}',
+        "Only @acme.com emails can access this workspace with",
+      ],
+      [
+        '{"AUTH_DOMAINS":"a.com, b.com, a.com"}',
+        "Only @a.com or @b.com emails can access this workspace with",
+      ],
+      [
+        '{"AUTH_DOMAINS":"a.com,b.com,c.com"}',
+        "Only approved domain emails can access this workspace with",
+      ],
+      [
+        '{"AUTH_DOMAINS":"not a domain, <script>"}',
+        "Only approved domain emails can access this workspace with",
+      ],
+      [null, "Only approved domain emails can access this workspace with"],
+    ];
+    w.onPreflight(() => Response.json({ ok: false, reason: "policy:tenant" }));
+    for (let i = 0; i < cases.length; i++) {
+      const [vars, expectedPrefix] = cases[i] as [string | null, string];
+      const email = `ada-${i}@example.com`;
+      await w.list(email, [hit("acme")]);
+      await platformDb
+        .prepare("UPDATE installs SET vars = ? WHERE id = ?")
+        .bind(vars, INSTALLS.acme)
+        .run();
+      const g = await googleSignIn(w, await open(w, new Browser(w)), { email });
+      expect(g.html).toContain(`${expectedPrefix} Google.`);
+      expect(g.html).toContain("Domain restricted");
+      expect(g.html).toContain("Switch account");
+      const e = await emailSignIn(w, await open(w, new Browser(w)), email);
+      expect(e.html).toContain(`${expectedPrefix} email.`);
+    }
+  });
+
+  it("maps every preflight refusal reason and failure mode to exact pill, copy, and CTA", async () => {
+    const extraIds = [
+      ["d1", "idddddddddd1"],
+      ["d2", "idddddddddd2"],
+      ["d3", "idddddddddd3"],
+      ["d4", "idddddddddd4"],
+      ["d5", "idddddddddd5"],
+      ["d6", "idddddddddd6"],
+      ["d7", "idddddddddd7"],
+    ] as const;
+    for (const [slug, id] of extraIds) {
+      await seedInstall(id, slug, "active", {
+        vars:
+          slug === "d1"
+            ? { AUTH_DOMAINS: "corp.example" }
+            : slug === "d3"
+              ? { AUTH_PROVIDERS: "email" }
+              : undefined,
+      });
+    }
+    const hits: MemberHit[] = [
+      hit("acme"),
+      ...extraIds.map(([slug, id]) => ({
+        installId: id,
+        role: "member",
+        slug,
+        appHost: `${slug}.${APP}`,
+        methods: slug === "d3" ? ["email"] : ["google", "email"],
+      })),
+    ];
+    await w.list(ADA, hits);
+    w.onPreflight((installId) => {
+      switch (installId) {
+        case INSTALLS.acme:
+          return Response.json({ ok: true });
+        case "idddddddddd1":
+          return Response.json({ ok: false, reason: "policy:tenant" });
+        case "idddddddddd2":
+          return Response.json({
+            ok: false,
+            reason: "policy:identity_conflict",
+          });
+        case "idddddddddd3":
+          return Response.json({
+            ok: false,
+            reason: "policy:method_not_offered",
+          });
+        case "idddddddddd4":
+          return Response.json({ ok: false, reason: "cannot_connect" });
+        case "idddddddddd5":
+          return Response.json({ ok: false, reason: "policy:invite_expired" });
+        case "idddddddddd6":
+          return Response.json({ ok: false, reason: "policy:outsider_off" });
+        case "idddddddddd7":
+          return Response.json({ ok: false, reason: "policy:unknown_future" });
+        default:
+          return Response.json({ ok: true });
+      }
+    });
+    const g = await googleSignIn(w, await open(w));
+    expect(g.back.status).toBe(200);
+    expect(g.html).toContain("Choose which workspaces Claude can use");
+    expect(g.html).toContain("Approve 1 workspace");
+    expect(g.html).toContain("7 workspaces can&#39;t use this Google sign-in.");
+    expect(g.back.headers.get("content-security-policy")).toContain(
+      `script-src ${await pickerScriptHash()}`,
+    );
+    expect(g.html).toContain("Domain restricted");
+    expect(g.html).toContain(
+      "Only @corp.example emails can access this workspace with Google.",
+    );
+    expect(g.html).toContain("Different sign-in");
+    expect(g.html).toContain(`Sign in on d2.${APP} first`);
+    expect(g.html).toContain("Code required");
+    expect(g.html).toContain("Use email code");
+    expect(g.html).toContain(
+      "Your role or workspace plan doesn&#39;t allow connecting apps.",
+    );
+    expect(g.html).toContain("Invite expired");
+    expect(g.html).toContain("Your invite to this workspace has expired.");
+    expect(g.html).toContain(
+      "External access is turned off for this workspace.",
+    );
+    expect(g.html).toContain("You don&#39;t have access to this workspace.");
+  });
+
+  it("fails closed as unavailable on non-200, bad JSON, throw, missing gates, or non-serving install", async () => {
+    await w.list(ADA, [hit("acme"), hit("beta"), hit("cyan")]);
+    w.onPreflight((installId) => {
+      if (installId === INSTALLS.acme)
+        return new Response("boom", { status: 500 });
+      if (installId === INSTALLS.beta)
+        return new Response("not-json", { status: 200 });
+      throw new Error("network down");
+    });
+    const g = await googleSignIn(w, await open(w));
+    expect(g.back.status).toBe(200);
+    expect(g.html).toContain("Your account can't connect to these workspaces");
+    expect(g.html.match(/Can&#39;t reach/g)).toHaveLength(3);
+    expect(g.html).toContain(
+      "We couldn&#39;t check access to this workspace right now.",
+    );
+
+    // Missing deps.gates fails closed as unavailable.
+    const noGates = world({}, { gates: undefined });
+    await noGates.list(ADA, [hit("acme")]);
+    const g2 = await googleSignIn(noGates, await open(noGates));
+    expect(g2.html).toContain("Can't connect Claude to acme");
+    expect(g2.html).toContain("Can&#39;t reach");
+    expect(noGates.preflightCalls).toHaveLength(0);
+
+    // Suspended install fails closed as unavailable without dispatching.
+    await platformDb
+      .prepare(
+        "UPDATE install_lifecycle SET suspended_at = 1 WHERE install_id = ?",
+      )
+      .bind(INSTALLS.acme)
+      .run();
+    const w3 = world();
+    await w3.list(ADA, [hit("acme")]);
+    const g3 = await googleSignIn(w3, await open(w3));
+    expect(g3.html).toContain("Can't connect Claude to acme");
+    expect(g3.html).toContain("Can&#39;t reach");
+    expect(w3.preflightCalls).toHaveLength(0);
+  });
+
+  it("enforces per-call preflight timeout using fake timers without blocking fast workspaces", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const timedW = world({}, { preflightTimeoutMs: 1500 });
+    await timedW.list(ADA, [hit("acme"), hit("beta")]);
+    let aborted = false;
+    timedW.onPreflight((installId, dc) => {
+      if (installId === INSTALLS.acme) return Response.json({ ok: true });
+      return new Promise<Response>(() => {
+        // Never resolves; simulates a hung install.
+        aborted = true;
+        void dc;
+      });
+    });
+    const o = await open(timedW);
+    const pending = googleSignIn(timedW, o);
+    await vi.advanceTimersByTimeAsync(1500);
+    const g = await pending;
+    expect(aborted).toBe(true);
+    expect(g.back.status).toBe(200);
+    expect(g.html).toContain("Choose which workspaces Claude can use");
+    expect(g.html).toContain(`value="hosted:${INSTALLS.acme}"`);
+    expect(g.html).toContain("Can&#39;t reach");
+    expect(g.html).toContain("Approve 1 workspace");
+  });
+
+  it("verifiedChoice fails closed on forged POST for ineligible, not_member, or unavailable workspaces", async () => {
+    await w.list(ADA, [hit("acme"), hit("beta")]);
+    w.onPreflight((installId) =>
+      installId === INSTALLS.beta
+        ? Response.json({ ok: false, reason: "cannot_connect" })
+        : Response.json({ ok: true }),
+    );
+    const o = await open(w);
+    const g = await googleSignIn(w, o);
+    expect(g.back.status).toBe(200);
+
+    // Forged POST trying to approve ineligible beta alongside acme -> 400 re-rendered picker, 0 grants.
+    const forged = await o.b.post(
+      entries(g.html, [
+        ["action", "hosted_approve"],
+        ["ws", `hosted:${INSTALLS.acme}`],
+        ["ws", `hosted:${INSTALLS.beta}`],
+        ["default", `hosted:${INSTALLS.acme}`],
+      ]),
+    );
+    expect(forged.status).toBe(400);
+    expect(await rowsOf("grants")).toHaveLength(0);
+    const reRendered = await forged.text();
+    expect(reRendered).toContain("Choose which workspaces Claude can use");
+    expect(reRendered).toContain("Access restricted");
+
+    // Flow survived: approving ONLY eligible acme succeeds (303) and runs preflight only on acme.
+    w.preflightCalls.length = 0;
+    const ok = await o.b.post(
+      entries(reRendered, [
+        ["action", "hosted_approve"],
+        ["ws", `hosted:${INSTALLS.acme}`],
+        ["default", `hosted:${INSTALLS.acme}`],
+      ]),
+    );
+    expect(ok.status).toBe(303);
+    expect(w.preflightCalls).toHaveLength(1);
+    expect(
+      (await rowsOf("grant_workspaces")).map((r) => r.workspace_id),
+    ).toEqual([`hosted:${INSTALLS.acme}`]);
+  });
+
+  it("allows hosted_custom with 0 hosted workspaces from an all-ineligible picker, and refuses forged ineligible ws", async () => {
+    await w.list(ADA, [hit("acme"), hit("beta")]);
+    w.onPreflight(() => Response.json({ ok: false, reason: "policy:tenant" }));
+    const o = await open(w);
+    const g = await googleSignIn(w, o);
+    expect(g.html).toContain("Your account can't connect to these workspaces");
+
+    // Forged hosted_custom carrying an ineligible ws is refused with 400.
+    const fake = fakeWorkspace();
+    const badCustom = await o.b.post(
+      entries(g.html, [
+        ["action", "hosted_custom"],
+        ["workspace_url", WS],
+        ["ws", `hosted:${INSTALLS.acme}`],
+        ["default", `hosted:${INSTALLS.acme}`],
+      ]),
+      { ...w.deps, ...fake.deps },
+    );
+    expect(badCustom.status).toBe(400);
+    expect(await rowsOf("pending_authorizations")).toHaveLength(0);
+    const freshHtml = await badCustom.text();
+
+    // Legitimate hosted_custom with 0 ws checkboxes succeeds directly to custom-domain OAuth.
+    const goodCustom = await o.b.post(
+      entries(freshHtml, [
+        ["action", "hosted_custom"],
+        ["workspace_url", WS],
+      ]),
+      { ...w.deps, ...fake.deps },
+    );
+    expect(goodCustom.status).toBe(303);
+    expect(new URL(goodCustom.headers.get("location") as string).origin).toBe(
+      WS_ORIGIN,
+    );
+    const [pending] = await rowsOf("pending_authorizations");
+    expect(pending?.hosted).toBeNull();
+  });
+
+  it("Use email code CTA drops the prior Google flow and starts an email-code flow cleanly", async () => {
+    await w.list(ADA, [hit("acme", ["email"])]);
+    w.onPreflight((_installId, dc) => {
+      const p = dc.props as unknown as GatewayPreflightProps;
+      return p.mcpGateway.method === "google"
+        ? Response.json({ ok: false, reason: "policy:needs_code" })
+        : Response.json({ ok: true });
+    });
+    const o = await open(w);
+    const g = await googleSignIn(w, o);
+    expect(g.html).toContain("Can't connect Claude to acme");
+    expect(g.html).toContain("Use email code");
+    expect(g.html).toContain('id="email-code-form"');
+    const [beforeFlow] = await rowsOf("hosted_flows");
+    expect(beforeFlow?.method).toBe("google");
+
+    // Click "Use email code" (posts email_start with email=ADA from email-code-form).
+    const codeStep = await o.b.post(
+      entries(g.html, [
+        ["action", "email_start"],
+        ["email", ADA],
+      ]),
+    );
+    expect(codeStep.status).toBe(200);
+    const codeHtml = await codeStep.text();
+    expect(codeHtml).toContain("Check your email");
+    await w.settle();
+    const flows = await rowsOf("hosted_flows");
+    expect(flows).toHaveLength(1);
+    expect(flows[0]?.id).not.toBe(beforeFlow?.id);
+    expect(flows[0]?.method).toBe("email");
+    expect(flows[0]?.google_sub).toBeNull();
+    expect(flows[0]?.verified_at).toBeNull();
+
+    // Complete email verification -> now acme is eligible!
+    const verify = await o.b.post(
+      entries(codeHtml, [
+        ["action", "email_verify"],
+        ["code", codeOf(w)],
+      ]),
+    );
+    expect(verify.status).toBe(200);
+    expect(await verify.text()).toContain("Allow Claude to access acme?");
+  });
+
+  it("falls back to Switch account for needs_code when WELCOME_EMAIL is not configured", async () => {
+    const noEmail = world({ WELCOME_EMAIL: undefined });
+    await noEmail.list(ADA, [hit("acme")]);
+    noEmail.onPreflight(() =>
+      Response.json({ ok: false, reason: "policy:needs_code" }),
+    );
+    const g = await googleSignIn(noEmail, await open(noEmail));
+    expect(g.html).toContain("Code required");
+    expect(g.html).toContain("Switch account");
+    expect(g.html).not.toContain("Use email code");
+    expect(g.html).not.toContain('id="email-code-form"');
   });
 });
