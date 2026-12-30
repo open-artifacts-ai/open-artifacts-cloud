@@ -479,13 +479,23 @@ export function cfClient(o: {
         await res.body?.cancel().catch(() => {});
         if (e instanceof CfError || e instanceof BodySizeLimitError) throw e;
         if (init.signal?.aborted) throw init.signal.reason ?? e;
-        last = new CfError(
-          method,
-          route,
-          0,
-          `network: ${(e as Error)?.name || "Error"}`,
-        );
-        if (method === "GET" || method === "HEAD" || !res.ok) continue;
+        const msg = `network: ${(e as Error)?.name || "Error"}`;
+        if (!res.ok) {
+          if (ok.includes(res.status))
+            return {
+              status: res.status,
+              body: undefined,
+              text: "",
+              bytes: undefined,
+              headers: res.headers,
+              attempt: i,
+            };
+          last = new CfError(method, route, res.status, msg);
+          if (res.status !== 429 && res.status < 500) throw last;
+          continue;
+        }
+        last = new CfError(method, route, 0, msg);
+        if (method === "GET" || method === "HEAD") continue;
         throw last;
       }
       let parsed: unknown;

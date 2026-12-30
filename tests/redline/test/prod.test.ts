@@ -828,6 +828,68 @@ describe("prodClean (spec 2026-10-26)", () => {
       );
       expect(levelFor(e).level).toBe("infra");
     });
+
+    it("fails install_dirty (not InfraError) on Shared App secretList 404 with a broken body without retrying", async () => {
+      const w = cleanWorld();
+      w.topologyVersion = 1;
+      w.sharedApp = { secretNames: [], bindings: [] };
+      w.installs = [
+        {
+          ...w.installs[0],
+          topology: "shared",
+          contentHost: "acme.open-artifacts.page",
+        },
+      ];
+      w.healthz = {
+        ok: true,
+        installId: ID,
+        version: "0.507.2",
+        testHooks: false,
+      };
+      const { fetch: baseFetch } = await serve(w);
+      let secretListCalls = 0;
+      const wrapped: typeof fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/workers/scripts/oa-p-shared-app/secrets")) {
+          secretListCalls++;
+          if (secretListCalls === 1) {
+            let sent = false;
+            const body = new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (!sent) {
+                  sent = true;
+                  controller.enqueue(new TextEncoder().encode("{"));
+                  return;
+                }
+                controller.error(
+                  new DOMException(
+                    "The operation was aborted due to timeout",
+                    "TimeoutError",
+                  ),
+                );
+              },
+            });
+            return new Response(body, { status: 404 });
+          }
+        }
+        return baseFetch(input, init);
+      };
+
+      const e = await settle(
+        guardProdClean({ mode: "staging", prod: probe() }, (x) =>
+          prodClean(x, {
+            fetch: wrapped,
+            pubkey: PUB,
+            inventoryBearer: JWT,
+          }),
+        ),
+      );
+      expect(secretListCalls).toBe(1);
+      expect(e).toBeInstanceOf(ProdDirty);
+      expect(e).not.toBeInstanceOf(InfraError);
+      expect((e as ProdDirty).code).toBe("install_dirty");
+      expect(levelFor(e).level).toBe("fail");
+    });
   });
 
   describe("the red-line guard", () => {

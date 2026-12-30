@@ -434,7 +434,41 @@ describe("cfClient body-read error handling and retries", () => {
     expect((err as CfError).cfMessage).toBe("network: TimeoutError");
   });
 
-  it("retries a mutating POST when !res.ok and the error body read throws TimeoutError", async () => {
+  it("does not retry POST D1 create on 403 or 409 with a broken error body and preserves the HTTP status", async () => {
+    for (const status of [403, 409] as const) {
+      let calls = 0;
+      const cf = mkClient(async () => {
+        calls++;
+        if (calls === 1) {
+          return midBodyErrorResponse(
+            new DOMException(
+              "The operation was aborted due to timeout",
+              "TimeoutError",
+            ),
+            { status },
+          );
+        }
+        return new Response(
+          JSON.stringify({ success: true, result: { uuid: "db-replayed" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      });
+
+      const err = await cf.d1Create("test-db").then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(calls, String(status)).toBe(1);
+      expect(err, String(status)).toBeInstanceOf(CfError);
+      expect((err as CfError).status, String(status)).toBe(status);
+      expect((err as CfError).method, String(status)).toBe("POST");
+      expect((err as CfError).cfMessage, String(status)).toBe(
+        "network: TimeoutError",
+      );
+    }
+  });
+
+  it("accepts DELETE R2 object acknowledged 404 with a broken error body on attempt 1 without replaying", async () => {
     let calls = 0;
     const cf = mkClient(async () => {
       calls++;
@@ -444,17 +478,144 @@ describe("cfClient body-read error handling and retries", () => {
             "The operation was aborted due to timeout",
             "TimeoutError",
           ),
-          { status: 502 },
+          { status: 404 },
         );
       }
-      return new Response(
-        JSON.stringify({ success: true, result: { uuid: "db-uuid-1" } }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
+      throw new Error("must not replay acknowledged 404 DELETE");
     });
 
-    const id = await cf.d1Create("test-db");
-    expect(id).toBe("db-uuid-1");
-    expect(calls).toBe(2);
+    await expect(
+      cf.r2InstallDeleteObject("oa-p-iabcdefghijk", "uploads/a.bin"),
+    ).resolves.toBeUndefined();
+    expect(calls).toBe(1);
+  });
+
+  it("does not retry GET 404 (not in ok) with a broken error body and preserves status 404", async () => {
+    for (const [label, run] of [
+      [
+        "secretList",
+        (cf: ReturnType<typeof cfClient>) =>
+          cf.secretList({ kind: "account" }, "oa-p-shared-app"),
+      ],
+      [
+        "scriptSettings",
+        (cf: ReturnType<typeof cfClient>) =>
+          cf.scriptSettings({ kind: "account" }, "oa-p-shared-app"),
+      ],
+    ] as const) {
+      let calls = 0;
+      const cf = mkClient(async () => {
+        calls++;
+        if (calls === 1) {
+          return midBodyErrorResponse(
+            new DOMException(
+              "The operation was aborted due to timeout",
+              "TimeoutError",
+            ),
+            { status: 404 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: label === "secretList" ? [] : { bindings: [] },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      });
+
+      const err = await run(cf).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(calls, label).toBe(1);
+      expect(err, label).toBeInstanceOf(CfError);
+      expect((err as CfError).status, label).toBe(404);
+      expect((err as CfError).method, label).toBe("GET");
+      expect((err as CfError).cfMessage, label).toBe("network: TimeoutError");
+    }
+  });
+
+  it("retries GET and POST on 429 or 502 with a broken error body and succeeds on attempt 2", async () => {
+    for (const status of [429, 502] as const) {
+      let getCalls = 0;
+      const getCf = mkClient(async () => {
+        getCalls++;
+        if (getCalls === 1) {
+          return midBodyErrorResponse(
+            new DOMException(
+              "The operation was aborted due to timeout",
+              "TimeoutError",
+            ),
+            { status },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: { id: "tok-retry", status: "active" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      });
+      await expect(getCf.tokenVerify()).resolves.toEqual({
+        id: "tok-retry",
+        status: "active",
+      });
+      expect(getCalls, `GET ${status}`).toBe(2);
+
+      let postCalls = 0;
+      const postCf = mkClient(async () => {
+        postCalls++;
+        if (postCalls === 1) {
+          return midBodyErrorResponse(
+            new DOMException(
+              "The operation was aborted due to timeout",
+              "TimeoutError",
+            ),
+            { status },
+          );
+        }
+        return new Response(
+          JSON.stringify({ success: true, result: { uuid: "db-uuid-1" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      });
+      await expect(postCf.d1Create("test-db")).resolves.toBe("db-uuid-1");
+      expect(postCalls, `POST ${status}`).toBe(2);
+    }
+  });
+
+  it("preserves 429 or 502 when all 3 attempts fail with a broken error body", async () => {
+    for (const status of [429, 502] as const) {
+      for (const [method, run] of [
+        ["GET", (cf: ReturnType<typeof cfClient>) => cf.tokenVerify()],
+        ["POST", (cf: ReturnType<typeof cfClient>) => cf.d1Create("test-db")],
+      ] as const) {
+        let calls = 0;
+        const cf = mkClient(async () => {
+          calls++;
+          return midBodyErrorResponse(
+            new DOMException(
+              "The operation was aborted due to timeout",
+              "TimeoutError",
+            ),
+            { status },
+          );
+        });
+
+        const err = await run(cf).then(
+          () => null,
+          (e: unknown) => e,
+        );
+        expect(calls, `${method} ${status}`).toBe(3);
+        expect(err, `${method} ${status}`).toBeInstanceOf(CfError);
+        expect((err as CfError).status, `${method} ${status}`).toBe(status);
+        expect((err as CfError).method, `${method} ${status}`).toBe(method);
+        expect((err as CfError).cfMessage, `${method} ${status}`).toBe(
+          "network: TimeoutError",
+        );
+      }
+    }
   });
 });
