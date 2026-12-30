@@ -65,6 +65,228 @@ type Scenario = {
   onLogout?: () => void;
 };
 
+type PaidPollProbe = {
+  activeIntervals: Set<unknown>;
+  startedFetches: number;
+  inflightFetches: number;
+  settledFetches: number;
+  inflightCheckoutFetches: number;
+  fetchWrapped: boolean;
+  wrappedSetInterval: typeof window.setInterval | null;
+};
+
+// Installs Playwright fake timers plus a lightweight in-page probe for
+// paid-intent polling (5000ms setInterval + fetch/microtask completion) so
+// advancing the fake clock never races an in-flight poll or unarmed interval.
+async function installPaidPollClock(page: Page): Promise<void> {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const win = window as unknown as {
+      __oaPaidPollProbe?: PaidPollProbe;
+    };
+    const probe: PaidPollProbe = win.__oaPaidPollProbe ?? {
+      activeIntervals: new Set<unknown>(),
+      startedFetches: 0,
+      inflightFetches: 0,
+      settledFetches: 0,
+      inflightCheckoutFetches: 0,
+      fetchWrapped: false,
+      wrappedSetInterval: null,
+    };
+    win.__oaPaidPollProbe = probe;
+
+    if (window.setInterval !== probe.wrappedSetInterval) {
+      const origSetInterval = window.setInterval.bind(window);
+      const origClearInterval = window.clearInterval.bind(window);
+      const wrappedSetInterval = ((
+        handler: TimerHandler,
+        timeout?: number,
+        ...args: unknown[]
+      ) => {
+        const id = origSetInterval(handler, timeout, ...args);
+        if (timeout === 5000) {
+          probe.activeIntervals.add(id);
+        }
+        return id;
+      }) as typeof window.setInterval;
+      window.setInterval = wrappedSetInterval;
+      window.clearInterval = ((id?: number) => {
+        if (id !== undefined && id !== null) probe.activeIntervals.delete(id);
+        origClearInterval(id);
+      }) as typeof window.clearInterval;
+      probe.wrappedSetInterval = wrappedSetInterval;
+    }
+
+    if (!probe.fetchWrapped) {
+      probe.fetchWrapped = true;
+      const origFetch = window.fetch.bind(window);
+      const afterMicrotasks = (cb: () => void) => {
+        // Zero-delay macrotask that runs strictly after the full microtask
+        // checkpoint drains (api -> loadPaidIntent -> pollPaidOnce ->
+        // S.inflight = false, render/route/stopPoll/startPaidPoll) without
+        // touching fake-clocked timers.
+        const mc = new MessageChannel();
+        mc.port1.onmessage = () => {
+          mc.port1.onmessage = null;
+          cb();
+        };
+        mc.port2.postMessage(null);
+      };
+      window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const url = new URL(rawUrl, window.location.origin);
+        const isPaidIntent = url.pathname.startsWith(
+          "/api/v1/signup/paid-intent/",
+        );
+        const isPaidCheckout = url.pathname === "/api/v1/signup/paid-checkout";
+        if (!isPaidIntent && !isPaidCheckout) {
+          return origFetch(input, init);
+        }
+        if (isPaidIntent) {
+          probe.startedFetches += 1;
+          probe.inflightFetches += 1;
+        } else {
+          probe.inflightCheckoutFetches += 1;
+        }
+        let marked = false;
+        const markDone = () => {
+          if (marked) return;
+          marked = true;
+          afterMicrotasks(() => {
+            if (isPaidIntent) {
+              probe.inflightFetches -= 1;
+              probe.settledFetches += 1;
+            } else {
+              probe.inflightCheckoutFetches -= 1;
+            }
+          });
+        };
+        return origFetch(input, init).then(
+          (res) => {
+            const origText = res.text.bind(res);
+            res.text = () =>
+              origText().then(
+                (t) => {
+                  markDone();
+                  return t;
+                },
+                (err) => {
+                  markDone();
+                  throw err;
+                },
+              );
+            return res;
+          },
+          (err) => {
+            markDone();
+            throw err;
+          },
+        );
+      }) as typeof window.fetch;
+    }
+  });
+}
+
+async function advancePaidPoll(
+  page: Page,
+  options: { ms?: number; expectActiveAfter?: boolean } = {},
+): Promise<void> {
+  const ms = options.ms ?? 5000;
+  await page.waitForFunction(() => {
+    const p = (window as unknown as { __oaPaidPollProbe?: PaidPollProbe })
+      .__oaPaidPollProbe;
+    return !!p && p.inflightFetches === 0 && p.activeIntervals.size > 0;
+  });
+  const prevSettled = await page.evaluate(() => {
+    const p = (window as unknown as { __oaPaidPollProbe?: PaidPollProbe })
+      .__oaPaidPollProbe;
+    return p?.settledFetches ?? 0;
+  });
+
+  const responsePromise = page.waitForResponse((r) =>
+    new URL(r.url()).pathname.startsWith("/api/v1/signup/paid-intent/"),
+  );
+  await page.clock.runFor(ms);
+  const response = await responsePromise;
+  await response.finished();
+
+  await page.waitForFunction((prev) => {
+    const p = (window as unknown as { __oaPaidPollProbe?: PaidPollProbe })
+      .__oaPaidPollProbe;
+    return !!p && p.settledFetches > prev && p.inflightFetches === 0;
+  }, prevSettled);
+
+  if (options.expectActiveAfter === true) {
+    const active = await page.evaluate(
+      () =>
+        ((window as unknown as { __oaPaidPollProbe?: PaidPollProbe })
+          .__oaPaidPollProbe?.activeIntervals.size ?? 0) > 0,
+    );
+    expect(active).toBe(true);
+  } else if (options.expectActiveAfter === false) {
+    const active = await page.evaluate(
+      () =>
+        (window as unknown as { __oaPaidPollProbe?: PaidPollProbe })
+          .__oaPaidPollProbe?.activeIntervals.size ?? -1,
+    );
+    expect(active).toBe(0);
+  }
+}
+
+async function waitForPaidCheckoutSettled(page: Page): Promise<void> {
+  await page.waitForFunction(() => {
+    const p = (window as unknown as { __oaPaidPollProbe?: PaidPollProbe })
+      .__oaPaidPollProbe;
+    return !!p && p.inflightCheckoutFetches === 0;
+  });
+}
+
+async function expectNoPaidPoll(page: Page, ms = 15000): Promise<void> {
+  await page.waitForFunction(() => {
+    const p = (window as unknown as { __oaPaidPollProbe?: PaidPollProbe })
+      .__oaPaidPollProbe;
+    return !!p && p.inflightFetches === 0;
+  });
+  const before = await page.evaluate(() => {
+    const p = (window as unknown as { __oaPaidPollProbe?: PaidPollProbe })
+      .__oaPaidPollProbe;
+    return {
+      started: p?.startedFetches ?? 0,
+      active: p?.activeIntervals.size ?? -1,
+    };
+  });
+  expect(before.active).toBe(0);
+  await page.clock.runFor(ms);
+  const after = await page.evaluate(
+    () =>
+      new Promise<{ started: number; inflight: number; active: number }>(
+        (resolve) => {
+          const mc = new MessageChannel();
+          mc.port1.onmessage = () => {
+            mc.port1.onmessage = null;
+            const p = (
+              window as unknown as { __oaPaidPollProbe?: PaidPollProbe }
+            ).__oaPaidPollProbe;
+            resolve({
+              started: p?.startedFetches ?? 0,
+              inflight: p?.inflightFetches ?? 0,
+              active: p?.activeIntervals.size ?? -1,
+            });
+          };
+          mc.port2.postMessage(null);
+        },
+      ),
+  );
+  expect(after.active).toBe(0);
+  expect(after.inflight).toBe(0);
+  expect(after.started).toBe(before.started);
+}
+
 async function mount(page: Page, sc: Scenario): Promise<string[]> {
   const violations: string[] = [];
   let paidIntentCalls = 0;
@@ -663,8 +885,8 @@ test("Paid create 503 unavailable banner & successful 201 checkout redirect + mo
 test("Checkout return ?paid_intent=...&cancelled=1 with verified terminal cancelled/expired prefills slug & plan, shows cancelled alert, clears URL, and stops polling", async ({
   page,
 }) => {
+  await installPaidPollClock(page);
   for (const terminalStatus of ["cancelled", "expired"] as const) {
-    await page.clock.install();
     await page.setViewportSize({ width: 1280, height: 800 });
     let pollCalls = 0;
     const violations = await mount(page, {
@@ -717,7 +939,7 @@ test("Checkout return ?paid_intent=...&cancelled=1 with verified terminal cancel
 
     // Must not keep polling after verified terminal outcome
     expect(pollCalls).toBe(1);
-    await page.clock.runFor(15000);
+    await expectNoPaidPoll(page, 15000);
     expect(pollCalls).toBe(1);
     expect(violations).toEqual([]);
   }
@@ -726,7 +948,7 @@ test("Checkout return ?paid_intent=...&cancelled=1 with verified terminal cancel
 test("Checkout return ?paid_intent=... transitions payment_pending -> provisioning -> ready and calls POST /auth/open { installId }", async ({
   page,
 }) => {
-  await page.clock.install();
+  await installPaidPollClock(page);
   await page.setViewportSize({ width: 1280, height: 800 });
   const openBodies: unknown[] = [];
   let releaseOpen!: () => void;
@@ -792,12 +1014,12 @@ test("Checkout return ?paid_intent=... transitions payment_pending -> provisioni
   ).toBeVisible();
   await assertCleanCopyAndLayout(page, 1280);
 
-  await page.clock.runFor(5000);
+  await advancePaidPoll(page, { expectActiveAfter: true });
   await expect(
     page.getByRole("heading", { name: "Setting up acme-labs" }),
   ).toBeVisible();
 
-  await page.clock.runFor(5000);
+  await advancePaidPoll(page, { expectActiveAfter: false });
   await expect(
     page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
   ).toBeVisible();
@@ -811,7 +1033,7 @@ test("Checkout return ?paid_intent=... transitions payment_pending -> provisioni
 test("Flag-OFF outage resilience: ?paid_intent=... STILL reconciles and opens workspace even when paidMultiWorkspace is false", async ({
   page,
 }) => {
-  await page.clock.install();
+  await installPaidPollClock(page);
   await page.setViewportSize({ width: 1280, height: 800 });
   const openBodies: unknown[] = [];
   let releaseOpen!: () => void;
@@ -854,7 +1076,7 @@ test("Flag-OFF outage resilience: ?paid_intent=... STILL reconciles and opens wo
   await expect(
     page.getByRole("heading", { name: "Confirming your payment" }),
   ).toBeVisible();
-  await page.clock.runFor(5000);
+  await advancePaidPoll(page, { expectActiveAfter: false });
   await expect(
     page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
   ).toBeVisible();
@@ -1084,7 +1306,7 @@ test.describe("Audit R2 client-state fixes", () => {
   test("Unverified 503 on ?paid_intent=...&cancelled=1 shows Checking your checkout, keeps URL, and polls to paid -> ready", async ({
     page,
   }) => {
-    await page.clock.install();
+    await installPaidPollClock(page);
     await page.setViewportSize({ width: 1280, height: 800 });
     const openBodies: unknown[] = [];
     let releaseOpen!: () => void;
@@ -1151,12 +1373,12 @@ test.describe("Audit R2 client-state fixes", () => {
     );
     await assertCleanCopyAndLayout(page, 1280);
 
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: true });
     await expect(
       page.getByRole("heading", { name: "Setting up acme-labs" }),
     ).toBeVisible();
 
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: false });
     await expect(
       page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
     ).toBeVisible();
@@ -1170,7 +1392,7 @@ test.describe("Audit R2 client-state fixes", () => {
   test("503 on ?paid_intent=...&cancelled=1 -> poll checkout_open shows non-terminal info banner (never claims no charge), keeps URL & resume, and polls to paid -> ready", async ({
     page,
   }) => {
-    await page.clock.install();
+    await installPaidPollClock(page);
     await page.setViewportSize({ width: 1280, height: 800 });
     const openBodies: unknown[] = [];
     let releaseOpen!: () => void;
@@ -1235,7 +1457,7 @@ test.describe("Audit R2 client-state fixes", () => {
     await expect(
       page.getByRole("heading", { name: "Checking your checkout" }),
     ).toBeVisible();
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: true });
     await expect(
       page.getByRole("heading", { name: "Create a new workspace" }),
     ).toBeVisible();
@@ -1258,12 +1480,12 @@ test.describe("Audit R2 client-state fixes", () => {
     ).toBeEnabled();
 
     // Background poll continues on viewPaidCreate -> transitions to paid -> ready
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: true });
     await expect(
       page.getByRole("heading", { name: "Setting up acme-labs" }),
     ).toBeVisible();
 
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: false });
     await expect(
       page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
     ).toBeVisible();
@@ -1611,7 +1833,7 @@ test.describe("Audit R3 non-terminal checkout_open vs verified terminal unpaid",
 
     // Background polling lifecycle from bootstrap checkout_open -> checkout_open -> 503 -> payment_pending -> paid -> provisioning -> ready
     await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
-    await page.clock.install();
+    await installPaidPollClock(page);
     await page.setViewportSize({ width: 1280, height: 800 });
     const openBodies: unknown[] = [];
     let releaseOpen!: () => void;
@@ -1712,35 +1934,35 @@ test.describe("Audit R3 non-terminal checkout_open vs verified terminal unpaid",
     await page.getByLabel("Workspace address").fill("my-draft-slug");
 
     // Poll 2 (checkout_open) and Poll 3 (503) MUST NOT wipe out user's in-progress edits
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: true });
     await expect(page.getByLabel("Workspace address")).toHaveValue(
       "my-draft-slug",
     );
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: true });
     await expect(page.getByLabel("Workspace address")).toHaveValue(
       "my-draft-slug",
     );
 
     // Poll 4 (payment_pending) -> Confirming your payment
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: true });
     await expect(
       page.getByRole("heading", { name: "Confirming your payment" }),
     ).toBeVisible();
 
     // Poll 5 (paid) -> Setting up acme-labs
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: true });
     await expect(
       page.getByRole("heading", { name: "Setting up acme-labs" }),
     ).toBeVisible();
 
     // Poll 6 (provisioning) -> stays on Setting up acme-labs
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: true });
     await expect(
       page.getByRole("heading", { name: "Setting up acme-labs" }),
     ).toBeVisible();
 
     // Poll 7 (ready) -> automatically opens workspace via POST /auth/open { installId }
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: false });
     await expect(
       page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
     ).toBeVisible();
@@ -1754,8 +1976,8 @@ test.describe("Audit R3 non-terminal checkout_open vs verified terminal unpaid",
   test("Bootstrap checkout_open without &cancelled=1 also shows non-terminal info banner, keeps URL, and polls to verified terminal cancelled/expired", async ({
     page,
   }) => {
+    await installPaidPollClock(page);
     for (const terminalStatus of ["cancelled", "expired"] as const) {
-      await page.clock.install();
       await page.setViewportSize({ width: 1280, height: 800 });
       let pollCalls = 0;
       const violations = await mount(page, {
@@ -1812,7 +2034,7 @@ test.describe("Audit R3 non-terminal checkout_open vs verified terminal unpaid",
       );
 
       // Next poll delivers verified terminal outcome -> swaps banner to bad alert, clears URL, clears resume, stops polling
-      await page.clock.runFor(5000);
+      await advancePaidPoll(page, { expectActiveAfter: false });
       const alertBanner = page.locator(".nt.bad");
       await expect(alertBanner).toBeVisible();
       await expect(alertBanner).toContainText(
@@ -1832,7 +2054,7 @@ test.describe("Audit R3 non-terminal checkout_open vs verified terminal unpaid",
       ).toBeDisabled();
 
       expect(pollCalls).toBe(2);
-      await page.clock.runFor(15000);
+      await expectNoPaidPoll(page, 15000);
       expect(pollCalls).toBe(2);
       expect(violations).toEqual([]);
     }
@@ -1842,7 +2064,7 @@ test.describe("Audit R3 non-terminal checkout_open vs verified terminal unpaid",
     page,
   }) => {
     // 1. Back to workspaces stops polling and clears URL
-    await page.clock.install();
+    await installPaidPollClock(page);
     await page.setViewportSize({ width: 1280, height: 800 });
     let callsBack = 0;
     const v1 = await mount(page, {
@@ -1877,7 +2099,7 @@ test.describe("Audit R3 non-terminal checkout_open vs verified terminal unpaid",
     ).toBeVisible();
     expect(new URL(page.url()).search).toBe("");
     expect(callsBack).toBe(1);
-    await page.clock.runFor(15000);
+    await expectNoPaidPoll(page, 15000);
     expect(callsBack).toBe(1);
     expect(v1).toEqual([]);
 
@@ -1915,7 +2137,7 @@ test.describe("Audit R3 non-terminal checkout_open vs verified terminal unpaid",
     ).toBeVisible();
     expect(new URL(page.url()).search).toBe("");
     expect(callsSignOut).toBe(1);
-    await page.clock.runFor(15000);
+    await expectNoPaidPoll(page, 15000);
     expect(callsSignOut).toBe(1);
     expect(v2).toEqual([]);
 
@@ -1967,7 +2189,7 @@ test.describe("Audit R3 non-terminal checkout_open vs verified terminal unpaid",
     await page.getByRole("button", { name: "Continue to checkout" }).click();
     await sent;
     expect(callsSubmit).toBe(1);
-    await page.clock.runFor(15000);
+    await expectNoPaidPoll(page, 15000);
     expect(callsSubmit).toBe(1);
     resolveCheckout({
       status: 201,
@@ -1986,7 +2208,7 @@ test.describe("Audit R4 resume-race poll restart on non-navigating POST failure"
   test("503 resume race (already_paid): restarts polling after 503 unavailable -> provisioning -> ready -> opens workspace", async ({
     page,
   }) => {
-    await page.clock.install();
+    await installPaidPollClock(page);
     await page.setViewportSize({ width: 1280, height: 800 });
     const openBodies: unknown[] = [];
     let releaseOpen!: () => void;
@@ -2069,14 +2291,14 @@ test.describe("Audit R4 resume-race poll restart on non-navigating POST failure"
     expect(pollCalls).toBe(1);
 
     // Polling restarted cleanly -> next tick sees provisioning
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: true });
     await expect(
       page.getByRole("heading", { name: "Setting up acme-labs" }),
     ).toBeVisible();
     expect(pollCalls).toBe(2);
 
     // Subsequent tick sees ready -> opens workspace via POST /auth/open { installId }
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: false });
     await expect(
       page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
     ).toBeVisible();
@@ -2090,7 +2312,7 @@ test.describe("Audit R4 resume-race poll restart on non-navigating POST failure"
   test("Rejected POST (network error) resume race: restarts polling -> provisioning -> ready -> opens workspace", async ({
     page,
   }) => {
-    await page.clock.install();
+    await installPaidPollClock(page);
     await page.setViewportSize({ width: 1280, height: 800 });
     const openBodies: unknown[] = [];
     let releaseOpen!: () => void;
@@ -2165,13 +2387,13 @@ test.describe("Audit R4 resume-race poll restart on non-navigating POST failure"
     ).toBeVisible();
     expect(pollCalls).toBe(1);
 
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: true });
     await expect(
       page.getByRole("heading", { name: "Setting up acme-labs" }),
     ).toBeVisible();
     expect(pollCalls).toBe(2);
 
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: false });
     await expect(
       page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
     ).toBeVisible();
@@ -2185,7 +2407,7 @@ test.describe("Audit R4 resume-race poll restart on non-navigating POST failure"
   test("Invalid checkoutUrl restarts polling, while Back to workspaces and Sign out during in-flight failing POST keep polling stopped", async ({
     page,
   }) => {
-    await page.clock.install();
+    await installPaidPollClock(page);
     await page.setViewportSize({ width: 1280, height: 800 });
 
     // 1. 201 with unsafe checkoutUrl is a non-navigating failure -> restarts polling
@@ -2253,7 +2475,7 @@ test.describe("Audit R4 resume-race poll restart on non-navigating POST failure"
       ),
     ).toBeVisible();
     expect(callsUnsafe).toBe(1);
-    await page.clock.runFor(5000);
+    await advancePaidPoll(page, { expectActiveAfter: false });
     await expect(
       page.getByRole("heading", { name: /Ready\. Opening acme-labs/ }),
     ).toBeVisible();
@@ -2318,9 +2540,10 @@ test.describe("Audit R4 resume-race poll restart on non-navigating POST failure"
       page.getByRole("heading", { name: "Welcome back" }),
     ).toBeVisible();
     resolveBack({ status: 503, body: { error: { code: "unavailable" } } });
-    await backResp;
+    await (await backResp).finished();
+    await waitForPaidCheckoutSettled(page);
     expect(callsBack).toBe(1);
-    await page.clock.runFor(15000);
+    await expectNoPaidPoll(page, 15000);
     expect(callsBack).toBe(1);
     expect(v2).toEqual([]);
 
@@ -2379,9 +2602,10 @@ test.describe("Audit R4 resume-race poll restart on non-navigating POST failure"
       page.getByRole("heading", { name: "Sign up or log in" }),
     ).toBeVisible();
     resolveOut({ status: 503, body: { error: { code: "unavailable" } } });
-    await outResp;
+    await (await outResp).finished();
+    await waitForPaidCheckoutSettled(page);
     expect(callsOut).toBe(1);
-    await page.clock.runFor(15000);
+    await expectNoPaidPoll(page, 15000);
     expect(callsOut).toBe(1);
     expect(v3).toEqual([]);
   });
