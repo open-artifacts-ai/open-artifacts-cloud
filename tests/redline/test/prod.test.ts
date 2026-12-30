@@ -726,6 +726,170 @@ describe("prodClean (spec 2026-10-26)", () => {
       );
       expect(levelFor(e5).level).toBe("fail");
     });
+
+    it("retries a mid-body TimeoutError on an R2 object read and passes when attempt 2 succeeds", async () => {
+      const w = cleanWorld();
+      publish(w, { version: "1.2.3" });
+      const { fetch: baseFetch } = await serve(w);
+      let targetUrl: string | undefined;
+      let targetAttempts = 0;
+      const wrapped: typeof fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/r2/buckets/oa-p-releases/objects/")) {
+          targetUrl ??= url;
+          if (url === targetUrl) {
+            targetAttempts++;
+            if (targetAttempts === 1) {
+              let sent = false;
+              const body = new ReadableStream<Uint8Array>({
+                pull(controller) {
+                  if (!sent) {
+                    sent = true;
+                    controller.enqueue(new TextEncoder().encode("{"));
+                    return;
+                  }
+                  controller.error(
+                    new DOMException(
+                      "The operation was aborted due to timeout",
+                      "TimeoutError",
+                    ),
+                  );
+                },
+              });
+              return new Response(body, { status: 200 });
+            }
+          }
+        }
+        return baseFetch(input, init);
+      };
+
+      const r = await guardProdClean({ mode: "staging", prod: probe() }, (x) =>
+        prodClean(x, {
+          fetch: wrapped,
+          pubkey: PUB,
+          inventoryBearer: JWT,
+        }),
+      );
+      expect(r).toEqual({ level: "pass", releases: 1, installs: 1 });
+      expect(targetUrl).toBeDefined();
+      expect(targetAttempts).toBe(2);
+    });
+
+    it("converts 3x mid-body TimeoutError on an R2 object read into InfraError (never raw TimeoutError)", async () => {
+      const w = cleanWorld();
+      publish(w, { version: "1.2.3" });
+      const { fetch: baseFetch } = await serve(w);
+      let targetUrl: string | undefined;
+      let targetAttempts = 0;
+      const wrapped: typeof fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/r2/buckets/oa-p-releases/objects/")) {
+          targetUrl ??= url;
+          if (url === targetUrl) {
+            targetAttempts++;
+            let sent = false;
+            const body = new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (!sent) {
+                  sent = true;
+                  controller.enqueue(new TextEncoder().encode("{"));
+                  return;
+                }
+                controller.error(
+                  new DOMException(
+                    "The operation was aborted due to timeout",
+                    "TimeoutError",
+                  ),
+                );
+              },
+            });
+            return new Response(body, { status: 200 });
+          }
+        }
+        return baseFetch(input, init);
+      };
+
+      const e = await settle(
+        guardProdClean({ mode: "staging", prod: probe() }, (x) =>
+          prodClean(x, {
+            fetch: wrapped,
+            pubkey: PUB,
+            inventoryBearer: JWT,
+          }),
+        ),
+      );
+      expect(targetUrl).toBeDefined();
+      expect(targetAttempts).toBe(3);
+      expect(e).toBeInstanceOf(InfraError);
+      expect((e as Error).cause).toBeInstanceOf(CfError);
+      expect(((e as Error).cause as CfError).status).toBe(0);
+      expect(((e as Error).cause as CfError).cfMessage).toBe(
+        "network: TimeoutError",
+      );
+      expect(levelFor(e).level).toBe("infra");
+    });
+
+    it("fails install_dirty (not InfraError) on Shared App secretList 404 with a broken body without retrying", async () => {
+      const w = cleanWorld();
+      w.topologyVersion = 1;
+      w.sharedApp = { secretNames: [], bindings: [] };
+      w.installs = [
+        {
+          ...w.installs[0],
+          topology: "shared",
+          contentHost: "acme.open-artifacts.page",
+        },
+      ];
+      w.healthz = {
+        ok: true,
+        installId: ID,
+        version: "0.507.2",
+        testHooks: false,
+      };
+      const { fetch: baseFetch } = await serve(w);
+      let secretListCalls = 0;
+      const wrapped: typeof fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/workers/scripts/oa-p-shared-app/secrets")) {
+          secretListCalls++;
+          if (secretListCalls === 1) {
+            let sent = false;
+            const body = new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (!sent) {
+                  sent = true;
+                  controller.enqueue(new TextEncoder().encode("{"));
+                  return;
+                }
+                controller.error(
+                  new DOMException(
+                    "The operation was aborted due to timeout",
+                    "TimeoutError",
+                  ),
+                );
+              },
+            });
+            return new Response(body, { status: 404 });
+          }
+        }
+        return baseFetch(input, init);
+      };
+
+      const e = await settle(
+        guardProdClean({ mode: "staging", prod: probe() }, (x) =>
+          prodClean(x, {
+            fetch: wrapped,
+            pubkey: PUB,
+            inventoryBearer: JWT,
+          }),
+        ),
+      );
+      expect(secretListCalls).toBe(1);
+      expect(e).toBeInstanceOf(ProdDirty);
+      expect(e).not.toBeInstanceOf(InfraError);
+      expect((e as ProdDirty).code).toBe("install_dirty");
+      expect(levelFor(e).level).toBe("fail");
+    });
   });
 
   describe("the red-line guard", () => {
