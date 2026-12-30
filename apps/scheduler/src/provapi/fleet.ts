@@ -8,7 +8,8 @@
 // then must pass the canary smoke (smoke.ts, #1343): short active checks as a
 // dedicated smoke member. Then every other install that is behind moves at
 // once (cloud #433, Leo: "as soon as we have a healthy probe, we can keep
-// going"; leo goes with the rest). FLEET_CONCURRENCY only bounds how many
+// going"; leo goes with the rest, FLEET_CONCURRENCY at a time, as each job's
+// end wakes the next: cloud #694). FLEET_CONCURRENCY bounds how many
 // upgrades are open at a time. Nothing here waits or polls (cloud #264, Leo:
 // "Everything should be event-based, push, never PULL"): each run is one
 // pass, started by an event (the deploy's wake, and every ManageInstall
@@ -76,11 +77,14 @@ import {
 import { claimState, unclaimState } from "./state.js";
 
 /**
- * Open fleet upgrades at a time, the insert's own guard included. After the
- * canary, everything behind moves at once (cloud #433); this only bounds a
- * fleet far larger than today's.
+ * Open fleet upgrades at a time (queued or running), the insert's own guard
+ * included. A job's end wakes the fleet (wake.ts), which queues the next, so
+ * the rest follow one for one. cloud #694: an upgrade's render holds the
+ * release's modules and assets in memory (an estimated 40 MB or more), and
+ * ten at once in one provisioner isolate hit its 128 MB limit and died, so 2
+ * is what fits wherever they land.
  */
-export const FLEET_CONCURRENCY = 50;
+export const FLEET_CONCURRENCY = 2;
 /**
  * With the smoke required: one passing probe and an install has settled
  * (cloud #433: no settle wait, the canary smoke guards the rest).
