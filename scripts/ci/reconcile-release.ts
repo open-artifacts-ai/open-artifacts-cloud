@@ -453,6 +453,19 @@ function recentReleases(o: Watch) {
   );
 }
 
+// Only the watcher's own CI field connects an open issue to a past run.
+// Select from GitHub's release history, never from a run ID in issue text.
+function tracksRun(o: Watch, issue: Issue, run: Run) {
+  if (!issue.body?.startsWith("<!-- release-watch ")) return false;
+  const ci = /^- \*\*CI\*\* · (\S+)$/m.exec(issue.body)?.[1];
+  const attempt = Number(ci?.split("/").at(-1));
+  return (
+    positive(attempt) &&
+    attempt <= run.run_attempt &&
+    ci === runUrl(o.repo, { ...run, run_attempt: attempt })
+  );
+}
+
 function inspectRelease(
   o: Watch,
   main: Main,
@@ -466,14 +479,34 @@ function inspectRelease(
     out.summary.push("Production · no release observed");
     return;
   }
-  inspectReleaseRun(o, main, issues, out, run, true);
+  const currentTitles = new Set([
+    inspectReleaseRun(o, main, issues, out, run, "latest"),
+  ]);
   // A drill's prod job actually targets staging. Keep the last real
   // production result visible, without retrying an older deployment.
   if (parseRunName(run.display_title).drill) {
     const prod = recent.find((r) => r.display_title === "release");
-    if (prod) inspectReleaseRun(o, main, issues, out, prod, false);
+    if (prod)
+      currentTitles.add(
+        inspectReleaseRun(o, main, issues, out, prod, "production"),
+      );
     else
       out.summary.push("Production · no production run among recent attempts");
+  }
+  // A retry can finish after the next tag starts (#963). A sweep can
+  // recover a lost completion from the same bounded history. Never retry
+  // an older run or let it resolve a newer blocker for the same tag.
+  for (const prior of recent) {
+    if (reading(prior.status, prior.conclusion) !== "success") continue;
+    const issue = issues.find(
+      (i) => !currentTitles.has(i.title) && tracksRun(o, i, prior),
+    );
+    if (!issue) continue;
+    try {
+      inspectReleaseRun(o, main, [issue], out, prior, "previous");
+    } catch (e) {
+      inconclusive(o, out, `Verify release run ${prior.id}`, e);
+    }
   }
 }
 
@@ -483,7 +516,7 @@ function inspectReleaseRun(
   issues: Issue[],
   out: Observation,
   run: Run,
-  newest: boolean,
+  role: "latest" | "production" | "previous",
 ) {
   const { drill } = parseRunName(run.display_title);
   const target = pinPair(
@@ -494,6 +527,7 @@ function inspectReleaseRun(
   const title = `${drill ? "release drill failed" : "release failed"}: ${target.tag}`;
   const issue = issues.find((i) => i.title === title);
   const recorded = marker(issue);
+  if (role === "previous" && !recorded?.target) return title;
   if (
     (recorded?.target && !samePin(target, recorded.target)) ||
     (!samePin(target, main.pin) &&
@@ -505,7 +539,7 @@ function inspectReleaseRun(
   const pending = active(run);
   if (pending && o.now - timestamp(run.updated_at) < stuck) {
     out.summary.push(`${progress} · ${run.status}`);
-    return;
+    return title;
   }
   const input = collectRun(o, run);
   const d = decide(input);
@@ -530,13 +564,13 @@ function inspectReleaseRun(
           true,
         );
       else out.summary.push(proof);
-      return;
+      return title;
     }
     failed = "no successful prod job for this attempt";
   }
   let next =
     "Investigate the failed release step. The gate cannot advance on an unknown result.";
-  if (newest && d.action === "rerun" && samePin(main.pin, target)) {
+  if (role === "latest" && d.action === "rerun" && samePin(main.pin, target)) {
     const gate = readGate(o.read, o.repo, main.text);
     const latest = gate.newest;
     if (
@@ -565,6 +599,10 @@ function inspectReleaseRun(
     next,
     `${progress} · ${run.conclusion ?? run.status}, ${drill ? "drill" : "prod"} unverified`,
   );
+  if (role === "previous") {
+    out.summary.push(body);
+    return title;
+  }
   notice(
     out,
     issue,
@@ -574,6 +612,7 @@ function inspectReleaseRun(
     [run.id, run.run_attempt, run.status, run.conclusion, failed, next],
     target,
   );
+  return title;
 }
 
 type PinState = {
