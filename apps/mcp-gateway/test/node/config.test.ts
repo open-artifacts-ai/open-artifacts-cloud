@@ -220,10 +220,11 @@ describe("HTML only from the consent template", () => {
     const src = readFileSync(join(app, "src", "consent.ts"), "utf8");
     expect(src).not.toMatch(/<link\b|<img\b|<iframe\b|@import|url\(/i);
     expect(src).not.toMatch(/\bsrc=/i);
-    // The one dynamic link: "Create a workspace" to the sign-up page.
+    // The dynamic links: "Create a workspace" (sign-up page) and "Sign in on <host> first"
+    // (validated HTTPS workspace origin for picker refusal recovery, cloud #869).
     for (const m of src.matchAll(/\b(?:href|action)="([^"]*)"/g))
       expect(m[1]).toMatch(
-        /^(#|\/oauth\/authorize$|\$\{esc\(v\.signupUrl\)\}$)/,
+        /^(#|\/oauth\/authorize$|\$\{esc\(v\.signupUrl\)\}$|\$\{esc\(safeWorkspaceOrigin\(w\)\)\}$)/,
       );
   });
 });

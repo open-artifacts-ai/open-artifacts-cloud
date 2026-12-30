@@ -49,7 +49,20 @@ export type Deps = GuardOptions & {
   waitUntil?: (p: Promise<unknown>) => void;
   /** Google's key set for the ID token check (tests pass a local one). */
   jwks?: Parameters<typeof verifyGoogleIdTokenAnyDomain>[0]["jwks"];
+  /** Per-install timeout (ms) for picker admission preflight (default PREFLIGHT_TIMEOUT_MS). */
+  preflightTimeoutMs?: number;
 };
+
+export {
+  GATEWAY_ADMIT_CHECK_PATH,
+  type GatewayPreflightProps,
+  PREFLIGHT_TIMEOUT_MS,
+  type PreflightIdentity,
+  type PreflightResult,
+  parseAuthDomains,
+  parseAuthProviders,
+  preflightWorkspaces,
+} from "./preflight.js";
 
 /** Max Unicode code points for ctx.props.mcpGateway.clientName (matches server GATEWAY_CLIENT_NAME_MAX). */
 export const GATEWAY_CLIENT_NAME_MAX = 120;

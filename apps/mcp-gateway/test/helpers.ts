@@ -106,11 +106,28 @@ export function makeEnv(over: Partial<Env> = {}): Env {
 
 let rlNs = 1_000_000;
 /** One platform installs row (the real schema), in `state`. */
-export async function seedInstall(id: string, slug: string, state = "active") {
+export async function seedInstall(
+  id: string,
+  slug: string,
+  state = "active",
+  opts: {
+    topology?: "dedicated" | "shared";
+    vars?: Record<string, string> | string | null;
+    servingMode?: string;
+    suspendedAt?: number | null;
+    deletedAt?: number | null;
+  } = {},
+) {
   const t = Date.now();
   rlNs += 8;
+  const varsStr =
+    typeof opts.vars === "string"
+      ? opts.vars
+      : opts.vars
+        ? JSON.stringify(opts.vars)
+        : null;
   await raw.PLATFORM_DB.prepare(
-    "INSERT INTO installs (id, slug, app_host, content_host, owner_email, rl_ns, inputs_hash, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO installs (id, slug, app_host, content_host, owner_email, rl_ns, inputs_hash, state, topology, vars, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   )
     .bind(
       id,
@@ -121,15 +138,24 @@ export async function seedInstall(id: string, slug: string, state = "active") {
       rlNs,
       "h",
       state,
+      opts.topology ?? "dedicated",
+      varsStr,
       t,
       t,
     )
     .run();
   // The gateway only serves an install its lifecycle row routes (serving).
   await raw.PLATFORM_DB.prepare(
-    "INSERT INTO install_lifecycle (install_id, source, serving_mode, created_at, updated_at) VALUES (?, 'admin', 'serving', ?, ?)",
+    "INSERT INTO install_lifecycle (install_id, source, serving_mode, suspended_at, deleted_at, created_at, updated_at) VALUES (?, 'admin', ?, ?, ?, ?, ?)",
   )
-    .bind(id, t, t)
+    .bind(
+      id,
+      opts.servingMode ?? "serving",
+      opts.suspendedAt ?? null,
+      opts.deletedAt ?? null,
+      t,
+      t,
+    )
     .run();
 }
 

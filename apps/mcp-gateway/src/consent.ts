@@ -48,15 +48,29 @@ const GATEWAY_CSS = `
 .ws-list{margin-top:24px;display:grid;gap:8px}
 .ws-row{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:14px;min-height:68px;padding:12px 18px 12px 14px;border-radius:16px;background:var(--surface);box-shadow:inset 0 0 0 1px var(--line);min-width:0}
 .ws-row.single{grid-template-columns:1fr auto;margin-top:24px}
+.ws-row.is-unavailable{background:color-mix(in srgb,var(--surface) 58%,var(--matte));box-shadow:inset 0 0 0 1px var(--line);grid-template-columns:auto 1fr auto;align-items:start;padding-top:13px;padding-bottom:13px}
+.ws-row.single.is-unavailable{grid-template-columns:1fr auto;margin-top:24px}
 .ws-check{width:20px;height:20px;margin:0 0 0 4px;accent-color:var(--accent);cursor:pointer}
+.ws-unavail-icon{width:22px;height:22px;margin:2px 0 0 3px;border-radius:6px;display:grid;place-items:center;background:var(--matte-2);color:var(--t3)}
+.ws-unavail-icon svg{width:13px;height:13px}
 .ws-info{min-width:0}
 .ws-name{font-weight:500;line-height:1.3;overflow-wrap:anywhere}
+.ws-row.is-unavailable .ws-name{color:var(--t2)}
 .ws-host{font:400 12.5px/1.45 var(--mono);color:var(--t3);overflow-wrap:anywhere}
 .def-btn{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--t2);min-height:44px;cursor:pointer;white-space:nowrap}
 .def-btn:has(.def-radio:disabled){visibility:hidden}
 .def-radio{width:16px;height:16px;margin:0;accent-color:var(--accent)}
 .pill-ok{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--t2);white-space:nowrap}
 .pill-ok svg{width:16px;height:16px;color:var(--ok)}
+.pill-unavail{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:500;padding:2px 8px;border-radius:999px;white-space:nowrap;background:var(--warn-soft);color:var(--warn)}
+.pill-unavail.bad{background:var(--bad-soft);color:var(--bad)}
+.pill-unavail.neutral{background:var(--matte-2);color:var(--t2)}
+.ws-reason{grid-column:2 / -1;min-width:0;margin-top:6px;padding-top:8px;border-top:1px dashed var(--line);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;font-size:13px;line-height:1.4;color:var(--t2)}
+.ws-row.single.is-unavailable .ws-reason{grid-column:1 / -1}
+.ws-reason-text{display:flex;align-items:flex-start;gap:6px;flex:1 1 200px;min-width:0;overflow-wrap:anywhere}
+.ws-reason-text svg{width:14px;height:14px;margin-top:2.5px;color:var(--t3);flex:none}
+.ws-cta-link{display:inline;max-width:100%;min-width:0;font-size:12.5px;font-weight:500;line-height:1.4;color:var(--accent);text-decoration:underline;text-underline-offset:3px;white-space:normal;overflow-wrap:anywhere;flex:0 1 auto;background:none;border:0;padding:0;cursor:pointer;text-align:left}
+.ws-cta-link:hover{opacity:.82}
 .ws-hint{margin-top:8px;font-size:14px;line-height:1.45;color:var(--t3)}
 .ws-err{margin-top:8px;font-size:14px;line-height:1.45;color:var(--bad);overflow-wrap:anywhere}
 .ws-err[hidden]{display:none}
@@ -84,20 +98,30 @@ const GATEWAY_CSS = `
 .field-form>.hp{margin-top:0}
 .actions{margin-top:22px;display:grid;gap:8px;grid-auto-flow:column;grid-auto-columns:1fr}
 .actions.two{grid-template-columns:1fr 2fr;grid-auto-flow:row}
+.stack-btns{display:grid;gap:8px;margin-top:22px}
 .row-actions{margin-top:20px;display:flex;flex-wrap:wrap;gap:8px 20px;font-size:14px}
-.row-actions .linklike,.who .linklike{font-size:14px;color:var(--accent);font-weight:500;text-decoration:underline;text-underline-offset:3px}
+.row-actions .linklike,.who .linklike,.foot-note-row .linklike{font-size:14px;color:var(--accent);font-weight:500;text-decoration:underline;text-underline-offset:3px}
+.foot-note-row{margin-top:14px;font-size:13.5px;color:var(--t3);line-height:1.45}
+.foot-note-row a,.foot-note-row .linklike{font-size:inherit;color:var(--accent);font-weight:500;text-decoration:underline;text-underline-offset:3px}
 .sec-note,.foot-line{margin-top:20px;font-size:14px;line-height:1.5;color:var(--t3);text-wrap:pretty}
 .who{align-items:center;gap:2px 12px}
 .busy-lbl{display:none}
 .consent-card[aria-busy="true"] .b,.consent-card[aria-busy="true"] .inp{opacity:.5;pointer-events:none}
 .consent-card[data-busy="approve"] [data-idle-lbl]{display:none}
 .consent-card[data-busy="approve"] .busy-lbl{display:inline}
-#restart-form{display:none}
+#restart-form,#email-code-form{display:none}
 @media (max-width:900px){.ws-row{padding-right:14px;gap:12px}.ws-row:has(.def-btn){grid-template-columns:auto 1fr}.def-btn{grid-column:2;min-height:32px}}
 @media (max-width:720px){.quiet .gw{display:none}}
+@media (max-width:560px){.ws-row{padding:12px 13px;gap:10px}.ws-row.is-unavailable{grid-template-columns:auto 1fr}.ws-row.single.is-unavailable{grid-template-columns:1fr}.ws-row.is-unavailable .pill-unavail{grid-column:2;width:fit-content;margin-top:2px}.ws-row.single.is-unavailable .pill-unavail{grid-column:1}}
 `;
 
 const check = CHECK_ICON;
+const LOCK_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+const REASON_INFO_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>';
+const WARN_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><path d="M12 9v4M12 17h.01"/></svg>';
 
 // The three permissions, one line each. Public links are still named.
 const PERMS_HTML =
@@ -550,16 +574,35 @@ export function renderEmailCode(v: EmailCodeView): string {
 
 // --- The workspace picker ---------------------------------------------------------
 
+export type PickerRefusal =
+  | { kind: "tenant"; domains: string[] }
+  | { kind: "identity_conflict" }
+  | { kind: "needs_code" }
+  | { kind: "google_required" }
+  | { kind: "unavailable" }
+  | { kind: "cannot_connect" }
+  | { kind: "invite_expired" }
+  | { kind: "outsider_off" }
+  | { kind: "no_access" };
+
 export interface PickerWorkspace {
   /** "hosted:" + install id. */
   id: string;
   name: string;
   host: string;
+  /** HTTPS origin of the workspace; defaults to `https://${host}` when omitted. */
+  origin?: string;
+  /** Present when preflight refused this workspace; omit when eligible. */
+  refusal?: PickerRefusal;
 }
 
 export interface PickerView extends HostedView {
   /** The verified address. */
   email: string;
+  /** How the user signed in ("google" | "email"). Defaults to "google" when omitted. */
+  method?: "google" | "email";
+  /** Whether email-code sign-in is offered on this gateway (for needs_code CTA). */
+  emailOffered?: boolean;
   workspaces: PickerWorkspace[];
   /** Where "Create a workspace" goes (the sign-up page). */
   signupUrl: string;
@@ -587,7 +630,7 @@ export const PICKER_SCRIPT =
   'r.classList.toggle("checked",c.checked);d.disabled=!c.checked;' +
   "if(c.checked){n++;if(!first)first=d;if(d.checked)def=d}else{d.checked=false}});" +
   "if(!def&&first){first.checked=true}" +
-  'ok.disabled=n===0;lbl.textContent=n>1?"Approve "+n+" workspaces":"Approve";' +
+  'ok.disabled=n===0;lbl.textContent=n===1?"Approve 1 workspace":"Approve "+n+" workspaces";' +
   "if(none)none.hidden=n!==0;if(hint)hint.hidden=n===0}" +
   'f.addEventListener("pointerdown",function(e){var t=e.target;if(t&&t.nodeType!==1)t=t.parentElement;if(t&&t.closest&&t.closest(".def-btn"))ptr=true});' +
   'document.addEventListener("keydown",function(){ptr=false});' +
@@ -606,12 +649,166 @@ export async function pickerScriptHash(): Promise<string> {
 const whoRow = (email: string) =>
   `<div class="who"><span>Logged in as <b>${esc(email)}</b></span><button type="submit" form="restart-form" name="action" value="restart" class="linklike" formnovalidate>Not you?</button></div>`;
 
+interface RefusalSpec {
+  pill: string;
+  pillCls: "" | "neutral" | "bad";
+  icon: string;
+  text: string;
+  ctaHtml: string;
+  usesEmailCodeForm: boolean;
+}
+
+function safeWorkspaceOrigin(w: PickerWorkspace): string {
+  if (w.origin && /^https:\/\/[^/\s]+$/i.test(w.origin)) return w.origin;
+  return `https://${w.host}`;
+}
+
+function refusalSpec(
+  w: PickerWorkspace,
+  refusal: PickerRefusal,
+  method: "google" | "email",
+  emailOffered: boolean,
+): RefusalSpec {
+  const methodWord = method === "google" ? "Google" : "email";
+  const switchBtn =
+    '<button type="submit" form="restart-form" name="action" value="restart" class="ws-cta-link" formnovalidate>Switch account</button>';
+  const signInHostLink = `<a class="ws-cta-link" href="${esc(safeWorkspaceOrigin(w))}" target="_blank" rel="noopener noreferrer">Sign in on ${esc(w.host)} first</a>`;
+  const emailCodeBtn =
+    '<button type="submit" form="email-code-form" name="action" value="email_start" class="ws-cta-link" formnovalidate>Use email code</button>';
+
+  switch (refusal.kind) {
+    case "tenant": {
+      let text: string;
+      if (refusal.domains.length === 1) {
+        text = `Only @${refusal.domains[0]} emails can access this workspace with ${methodWord}.`;
+      } else if (refusal.domains.length === 2) {
+        text = `Only @${refusal.domains[0]} or @${refusal.domains[1]} emails can access this workspace with ${methodWord}.`;
+      } else {
+        text = `Only approved domain emails can access this workspace with ${methodWord}.`;
+      }
+      return {
+        pill: "Domain restricted",
+        pillCls: "neutral",
+        icon: LOCK_ICON,
+        text,
+        ctaHtml: switchBtn,
+        usesEmailCodeForm: false,
+      };
+    }
+    case "identity_conflict":
+      return {
+        pill: "Different sign-in",
+        pillCls: "",
+        icon: REASON_INFO_ICON,
+        text: "This email is linked to a different sign-in method on this workspace.",
+        ctaHtml: signInHostLink,
+        usesEmailCodeForm: false,
+      };
+    case "needs_code":
+      return {
+        pill: "Code required",
+        pillCls: "",
+        icon: REASON_INFO_ICON,
+        text: "This workspace requires an email code instead of Google.",
+        ctaHtml: emailOffered ? emailCodeBtn : switchBtn,
+        usesEmailCodeForm: emailOffered,
+      };
+    case "google_required":
+      return {
+        pill: "Google required",
+        pillCls: "",
+        icon: REASON_INFO_ICON,
+        text: "This workspace requires Google sign-in.",
+        ctaHtml: switchBtn,
+        usesEmailCodeForm: false,
+      };
+    case "unavailable":
+      return {
+        pill: "Can't reach",
+        pillCls: "bad",
+        icon: WARN_ICON,
+        text: "We couldn't check access to this workspace right now.",
+        ctaHtml: signInHostLink,
+        usesEmailCodeForm: false,
+      };
+    case "cannot_connect":
+      return {
+        pill: "Access restricted",
+        pillCls: "neutral",
+        icon: LOCK_ICON,
+        text: "Your role or workspace plan doesn't allow connecting apps.",
+        ctaHtml: "",
+        usesEmailCodeForm: false,
+      };
+    case "invite_expired":
+      return {
+        pill: "Invite expired",
+        pillCls: "",
+        icon: REASON_INFO_ICON,
+        text: "Your invite to this workspace has expired.",
+        ctaHtml: "",
+        usesEmailCodeForm: false,
+      };
+    case "outsider_off":
+      return {
+        pill: "Access restricted",
+        pillCls: "neutral",
+        icon: LOCK_ICON,
+        text: "External access is turned off for this workspace.",
+        ctaHtml: "",
+        usesEmailCodeForm: false,
+      };
+    case "no_access":
+      return {
+        pill: "Access restricted",
+        pillCls: "neutral",
+        icon: LOCK_ICON,
+        text: "You don't have access to this workspace.",
+        ctaHtml: "",
+        usesEmailCodeForm: false,
+      };
+  }
+}
+
+function unavailableRow(
+  w: PickerWorkspace,
+  single: boolean,
+  method: "google" | "email",
+  emailOffered: boolean,
+): { html: string; usesEmailCodeForm: boolean } {
+  const spec = refusalSpec(w, w.refusal as PickerRefusal, method, emailOffered);
+  const pillCls = spec.pillCls
+    ? `pill-unavail ${spec.pillCls}`
+    : "pill-unavail";
+  const html =
+    `<div class="ws-row is-unavailable${single ? " single" : ""}" aria-disabled="true">` +
+    (single
+      ? ""
+      : `<span class="ws-unavail-icon" aria-hidden="true">${spec.icon}</span>`) +
+    '<div class="ws-info">' +
+    `<div class="ws-name"><span class="ws-name-t">${esc(w.name)}</span></div>` +
+    `<div class="ws-host">${esc(w.host)}</div>` +
+    "</div>" +
+    `<span class="${pillCls}">${esc(spec.pill)}</span>` +
+    '<div class="ws-reason">' +
+    `<span class="ws-reason-text">${spec.icon}<span>${esc(spec.text)}</span></span>` +
+    spec.ctaHtml +
+    "</div>" +
+    "</div>";
+  return { html, usesEmailCodeForm: spec.usesEmailCodeForm };
+}
+
 export function renderPicker(v: PickerView): string {
   const label = clientLabel(v.client);
-  const ws = v.workspaces.slice(0, PICKER_MAX);
+  const method = v.method ?? "google";
+  const emailOffered = v.emailOffered ?? true;
+  const signInPhrase = method === "google" ? "Google sign-in" : "email sign-in";
+  const all = v.workspaces.slice(0, PICKER_MAX);
+  const eligible = all.filter((w) => !w.refusal);
+  const ineligible = all.filter((w) => !!w.refusal);
 
   // Zero: nothing to allow. No grant is possible from here.
-  if (ws.length === 0) {
+  if (eligible.length === 0 && ineligible.length === 0) {
     const body =
       postFormOpen(v, "picker-form") +
       clientRow(v.client) +
@@ -644,9 +841,9 @@ export function renderPicker(v: PickerView): string {
     open: false,
   });
 
-  // Single: auto-selected, no checkbox friction.
-  if (ws.length === 1) {
-    const w = ws[0] as PickerWorkspace;
+  // Single eligible: auto-selected, no checkbox friction.
+  if (eligible.length === 1 && ineligible.length === 0) {
+    const w = eligible[0] as PickerWorkspace;
     const body =
       postFormOpen(v, "picker-form") +
       clientRow(v.client) +
@@ -678,10 +875,68 @@ export function renderPicker(v: PickerView): string {
     });
   }
 
-  // Multi: every row checked at first, the first slug the default.
-  // The checked radio alone marks the default, with and without JS (v5 draws no
-  // row highlight), so no row hard-codes `is-default`.
-  const rows = ws
+  // Single ineligible: Approve is disabled, row explains why with recovery CTA.
+  if (eligible.length === 0 && ineligible.length === 1) {
+    const w = ineligible[0] as PickerWorkspace;
+    const row = unavailableRow(w, true, method, emailOffered);
+    const body =
+      postFormOpen(v, "picker-form") +
+      clientRow(v.client) +
+      `<h1 class="card-h1">Can't connect ${esc(label)} to ${esc(w.name)}</h1>` +
+      redirectLine(v.client) +
+      `<p class="lead">Your current ${esc(signInPhrase)} (<b>${esc(v.email)}</b>) can't access this workspace.</p>` +
+      row.html +
+      custom +
+      '<div class="actions two">' +
+      '<button type="submit" name="decision" value="deny" class="b sec btn" formnovalidate>Cancel</button>' +
+      '<button type="button" class="b pri btn primary" disabled>Approve</button>' +
+      "</div>" +
+      SEC_NOTE(label) +
+      whoRow(v.email) +
+      "</form>" +
+      restartForm(v) +
+      (row.usesEmailCodeForm ? emailCodeForm(v) : "");
+    return page({
+      title: `Can't connect ${label} to ${w.name}`,
+      shell: "quiet",
+      gatewayHost: v.gatewayHost,
+      body,
+    });
+  }
+
+  // All ineligible (>= 2 blocked): distinct from zero workspaces, leads with Switch account.
+  if (eligible.length === 0) {
+    const rendered = ineligible.map((w) =>
+      unavailableRow(w, false, method, emailOffered),
+    );
+    const needsEmailForm = rendered.some((r) => r.usesEmailCodeForm);
+    const body =
+      postFormOpen(v, "picker-form") +
+      clientRow(v.client) +
+      '<h1 class="card-h1">Your account can\'t connect to these workspaces</h1>' +
+      redirectLine(v.client) +
+      `<p class="lead">We found ${ineligible.length} workspaces for <b>${esc(v.email)}</b>, but none accept your current ${esc(signInPhrase)}.</p>` +
+      `<div class="ws-list">${rendered.map((r) => r.html).join("")}</div>` +
+      '<div class="stack-btns">' +
+      '<button type="submit" form="restart-form" name="action" value="restart" class="b pri btn primary" formnovalidate>Switch account</button>' +
+      '<button type="submit" form="restart-form" name="decision" value="deny" class="b sec btn" formnovalidate>Cancel</button>' +
+      "</div>" +
+      custom +
+      '<p class="foot-note-row">Need to sign in with a different email? <button type="submit" form="restart-form" name="action" value="restart" class="linklike" formnovalidate>Switch account</button> instead of creating a new workspace.</p>' +
+      "</form>" +
+      restartForm(v) +
+      (needsEmailForm ? emailCodeForm(v) : "");
+    return page({
+      title: "Your account can't connect to these workspaces",
+      shell: "quiet",
+      gatewayHost: v.gatewayHost,
+      body,
+    });
+  }
+
+  // Multi: >= 2 eligible, or 1 eligible + >= 1 ineligible.
+  // Every eligible row checked at first, the first slug the default; unavailable rows follow.
+  const eligibleRows = eligible
     .map(
       (w, i) =>
         '<div class="ws-row checked" data-ws>' +
@@ -694,25 +949,36 @@ export function renderPicker(v: PickerView): string {
         "</div>",
     )
     .join("");
-  const n = ws.length;
+  const renderedIneligible = ineligible.map((w) =>
+    unavailableRow(w, false, method, emailOffered),
+  );
+  const needsEmailForm = renderedIneligible.some((r) => r.usesEmailCodeForm);
+  const n = eligible.length;
+  const approveLabel =
+    n === 1 ? "Approve 1 workspace" : `Approve ${n} workspaces`;
+  const hintText =
+    ineligible.length === 0
+      ? `${label} uses the default unless you ask for another by name.`
+      : `${label} uses the default unless you ask for another by name. ${ineligible.length === 1 ? "1 workspace" : `${ineligible.length} workspaces`} can't use this ${signInPhrase}.`;
   const body =
     postFormOpen(v, "picker-form") +
     clientRow(v.client) +
     `<h1 class="card-h1">Choose which workspaces ${esc(label)} can use</h1>` +
     redirectLine(v.client) +
-    `<div class="ws-list">${rows}</div>` +
+    `<div class="ws-list">${eligibleRows}${renderedIneligible.map((r) => r.html).join("")}</div>` +
     '<div class="ws-err" role="alert" data-none hidden>Select at least one workspace to continue.</div>' +
-    `<div class="ws-hint" data-hint>${esc(label)} uses the default unless you ask for another by name.</div>` +
+    `<div class="ws-hint" data-hint>${esc(hintText)}</div>` +
     custom +
     PERMS_HTML +
     '<div class="actions two">' +
     '<button type="submit" name="decision" value="deny" class="b sec btn" formnovalidate>Cancel</button>' +
-    `<button type="submit" name="action" value="hosted_approve" class="b pri btn primary" data-approve><span data-approve-lbl>Approve ${n} workspaces</span></button>` +
+    `<button type="submit" name="action" value="hosted_approve" class="b pri btn primary" data-approve><span data-approve-lbl>${approveLabel}</span></button>` +
     "</div>" +
     SEC_NOTE(label) +
     whoRow(v.email) +
     "</form>" +
-    restartForm(v);
+    restartForm(v) +
+    (needsEmailForm ? emailCodeForm(v) : "");
   return page({
     title: `Choose which workspaces ${label} can use`,
     shell: "quiet",
@@ -729,6 +995,11 @@ export function renderPicker(v: PickerView): string {
  */
 function restartForm(v: HostedView): string {
   return `<form id="restart-form" method="post" action="/oauth/authorize" novalidate>${hiddenInputs(v)}</form>`;
+}
+
+/** "Use email code" posts directly to email_start for the verified address. */
+function emailCodeForm(v: PickerView): string {
+  return `<form id="email-code-form" method="post" action="/oauth/authorize" novalidate>${hiddenInputs(v)}<input type="hidden" name="email" value="${esc(v.email)}"></form>`;
 }
 
 /** The picker's one form: every control posts here. */
