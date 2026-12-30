@@ -520,6 +520,289 @@ describe("POST /onboarding/profile gate ingest (cloud #1192)", () => {
     expect(limited.status).toBe(429);
     expect(await limited.json()).toEqual({ error: "rate_limited" });
   });
+
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  function pauseAfterNonceBatch(baseDb: D1Database) {
+    const paused = deferred();
+    const release = deferred();
+    let intercepted = false;
+    const wrappedDb = {
+      prepare: (query: string) => baseDb.prepare(query),
+      batch: async <T = unknown>(statements: D1PreparedStatement[]) => {
+        const res = await baseDb.batch<T>(statements);
+        if (!intercepted) {
+          intercepted = true;
+          paused.resolve();
+          await release.promise;
+        }
+        return res;
+      },
+    } as unknown as D1Database;
+    return { db: wrappedDb, paused: paused.promise, release: release.resolve };
+  }
+
+  it("refuses commit with 404 and inserts no row if install is soft-deleted between pre-check and upsert (new row)", async () => {
+    const a = await seedInstall({ slug: "onboard-race-new" });
+    const env = fakeEnv({
+      BROKER_REGISTRY: await registry({ [a.id]: KEY }),
+    }).env;
+    const triggerName = "test_onboarding_soft_delete_new";
+
+    await db
+      .prepare(
+        `CREATE TRIGGER ${triggerName}
+         AFTER INSERT ON rate_counters
+         WHEN NEW.key = 'onboarding-profile:min:${a.id}'
+         BEGIN
+           UPDATE install_lifecycle
+           SET deleted_at = ${NOW}, purge_at = ${NOW + 86_400_000}, serving_mode = 'closed'
+           WHERE install_id = '${a.id}';
+         END`,
+      )
+      .run();
+    try {
+      const res = await onboardingProfileSync(
+        await signedReq(
+          {
+            ts: NOW,
+            nonce: nonce(),
+            use_case: "team_docs",
+            primary_role: "engineering",
+            company_size: "11_50",
+          },
+          { install: a.id },
+        ),
+        env,
+        NOW,
+      );
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ error: "install_not_found" });
+      const lifecycle = await db
+        .prepare(
+          "SELECT deleted_at FROM install_lifecycle WHERE install_id = ?1",
+        )
+        .bind(a.id)
+        .first<{ deleted_at: number | null }>();
+      expect(lifecycle?.deleted_at).toBe(NOW);
+      expect(await readProfileRow(a.id)).toBeNull();
+    } finally {
+      await db.prepare(`DROP TRIGGER IF EXISTS ${triggerName}`).run();
+    }
+  });
+
+  it("refuses commit with 404 and leaves existing profile untouched if install is soft-deleted between pre-check and upsert (existing row)", async () => {
+    const a = await seedInstall({ slug: "onboard-race-existing" });
+    const env = fakeEnv({
+      BROKER_REGISTRY: await registry({ [a.id]: KEY }),
+    }).env;
+
+    const initial = await onboardingProfileSync(
+      await signedReq(
+        {
+          ts: NOW,
+          nonce: nonce(),
+          use_case: "team_docs",
+          primary_role: "engineering",
+          company_size: "11_50",
+        },
+        { install: a.id },
+      ),
+      env,
+      NOW,
+    );
+    expect(initial.status).toBe(200);
+
+    const t2 = NOW + 60_000;
+    const triggerName = "test_onboarding_soft_delete_existing";
+    await db
+      .prepare(
+        `CREATE TRIGGER ${triggerName}
+         AFTER INSERT ON rate_counters
+         WHEN NEW.key = 'onboarding-profile:min:${a.id}'
+         BEGIN
+           UPDATE install_lifecycle
+           SET deleted_at = ${t2}, purge_at = ${t2 + 86_400_000}, serving_mode = 'closed'
+           WHERE install_id = '${a.id}';
+         END`,
+      )
+      .run();
+    try {
+      const res = await onboardingProfileSync(
+        await signedReq(
+          {
+            ts: t2,
+            nonce: nonce(),
+            use_case: "personal_notes",
+            company_size: null,
+          },
+          { install: a.id },
+        ),
+        env,
+        t2,
+      );
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ error: "install_not_found" });
+      const lifecycle = await db
+        .prepare(
+          "SELECT deleted_at FROM install_lifecycle WHERE install_id = ?1",
+        )
+        .bind(a.id)
+        .first<{ deleted_at: number | null }>();
+      expect(lifecycle?.deleted_at).toBe(t2);
+      expect(await readProfileRow(a.id)).toEqual({
+        install_id: a.id,
+        use_case: "team_docs",
+        primary_role: "engineering",
+        company_size: "11_50",
+        updated_at: NOW,
+      });
+    } finally {
+      await db.prepare(`DROP TRIGGER IF EXISTS ${triggerName}`).run();
+    }
+  });
+
+  it("prevents a stale concurrent save from reverting a newer explicit clear or moving updated_at backward", async () => {
+    const a = await seedInstall({ slug: "onboard-race-lww" });
+    const reg = await registry({ [a.id]: KEY });
+    const env = fakeEnv({ BROKER_REGISTRY: reg }).env;
+    const gateA = pauseAfterNonceBatch(db);
+    const envA: Env = { ...env, PLATFORM_DB: gateA.db };
+
+    const reqA = await signedReq(
+      {
+        ts: NOW,
+        nonce: nonce(),
+        use_case: "team_docs",
+        company_size: "11_50",
+      },
+      { install: a.id },
+    );
+    const reqB = await signedReq(
+      {
+        ts: NOW + 10,
+        nonce: nonce(),
+        use_case: "personal_notes",
+        company_size: null,
+      },
+      { install: a.id },
+    );
+
+    const promiseA = onboardingProfileSync(reqA, envA, NOW + 10);
+    await gateA.paused;
+
+    const resB = await onboardingProfileSync(reqB, env, NOW + 10);
+    expect(resB.status).toBe(200);
+    expect(await readProfileRow(a.id)).toEqual({
+      install_id: a.id,
+      use_case: "personal_notes",
+      primary_role: null,
+      company_size: null,
+      updated_at: NOW + 10,
+    });
+
+    gateA.release();
+    const resA = await promiseA;
+    expect(resA.status).toBe(200);
+    expect(await readProfileRow(a.id)).toEqual({
+      install_id: a.id,
+      use_case: "personal_notes",
+      primary_role: null,
+      company_size: null,
+      updated_at: NOW + 10,
+    });
+  });
+
+  it("preserves both fields and monotonic updated_at across out-of-order disjoint concurrent patches", async () => {
+    const a = await seedInstall({ slug: "onboard-race-disjoint" });
+    const reg = await registry({ [a.id]: KEY });
+    const env = fakeEnv({ BROKER_REGISTRY: reg }).env;
+    const gateA = pauseAfterNonceBatch(db);
+    const envA: Env = { ...env, PLATFORM_DB: gateA.db };
+
+    const reqA = await signedReq(
+      {
+        ts: NOW,
+        nonce: nonce(),
+        use_case: "team_docs",
+      },
+      { install: a.id },
+    );
+    const reqB = await signedReq(
+      {
+        ts: NOW + 10,
+        nonce: nonce(),
+        primary_role: "engineering",
+      },
+      { install: a.id },
+    );
+
+    const promiseA = onboardingProfileSync(reqA, envA, NOW + 10);
+    await gateA.paused;
+
+    const resB = await onboardingProfileSync(reqB, env, NOW + 10);
+    expect(resB.status).toBe(200);
+
+    gateA.release();
+    const resA = await promiseA;
+    expect(resA.status).toBe(200);
+    expect(await readProfileRow(a.id)).toEqual({
+      install_id: a.id,
+      use_case: "team_docs",
+      primary_role: "engineering",
+      company_size: null,
+      updated_at: NOW + 10,
+    });
+  });
+
+  it("preserves earlier fields on a later partial update that omits them", async () => {
+    const a = await seedInstall({ slug: "onboard-partial-preserve" });
+    const env = fakeEnv({
+      BROKER_REGISTRY: await registry({ [a.id]: KEY }),
+    }).env;
+
+    const resA = await onboardingProfileSync(
+      await signedReq(
+        {
+          ts: NOW,
+          nonce: nonce(),
+          use_case: "team_docs",
+          primary_role: "design",
+        },
+        { install: a.id },
+      ),
+      env,
+      NOW,
+    );
+    expect(resA.status).toBe(200);
+
+    const resB = await onboardingProfileSync(
+      await signedReq(
+        {
+          ts: NOW + 10,
+          nonce: nonce(),
+          company_size: "2_10",
+        },
+        { install: a.id },
+      ),
+      env,
+      NOW + 10,
+    );
+    expect(resB.status).toBe(200);
+    expect(await readProfileRow(a.id)).toEqual({
+      install_id: a.id,
+      use_case: "team_docs",
+      primary_role: "design",
+      company_size: "2_10",
+      updated_at: NOW + 10,
+    });
+  });
 });
 
 describe("R2 listInstalls & R3 getInstall onboardingProfile reads and filters (cloud #1192)", () => {

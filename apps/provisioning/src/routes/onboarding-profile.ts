@@ -120,13 +120,55 @@ JOIN install_lifecycle l ON l.install_id = i.id
 WHERE i.id = ?1 AND i.state <> 'deleted' AND l.deleted_at IS NULL`;
 
 const UPSERT_PROFILE_SQL = `INSERT INTO install_onboarding_profile (
-  install_id, use_case, primary_role, company_size, updated_at
-) VALUES (?1, ?2, ?3, ?4, ?5)
+  install_id,
+  use_case,
+  primary_role,
+  company_size,
+  use_case_updated_at,
+  primary_role_updated_at,
+  company_size_updated_at,
+  updated_at
+)
+SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+WHERE EXISTS (
+  SELECT 1
+  FROM installs i
+  JOIN install_lifecycle l ON l.install_id = i.id
+  WHERE i.id = ?1 AND i.state <> 'deleted' AND l.deleted_at IS NULL
+)
 ON CONFLICT (install_id) DO UPDATE SET
-  use_case     = CASE WHEN ?6 = 1 THEN excluded.use_case     ELSE install_onboarding_profile.use_case     END,
-  primary_role = CASE WHEN ?7 = 1 THEN excluded.primary_role ELSE install_onboarding_profile.primary_role END,
-  company_size = CASE WHEN ?8 = 1 THEN excluded.company_size ELSE install_onboarding_profile.company_size END,
-  updated_at   = excluded.updated_at`;
+  use_case = CASE
+    WHEN ?9 = 1 AND (install_onboarding_profile.use_case_updated_at IS NULL OR ?8 >= install_onboarding_profile.use_case_updated_at)
+      THEN excluded.use_case
+    ELSE install_onboarding_profile.use_case
+  END,
+  use_case_updated_at = CASE
+    WHEN ?9 = 1 AND (install_onboarding_profile.use_case_updated_at IS NULL OR ?8 >= install_onboarding_profile.use_case_updated_at)
+      THEN excluded.use_case_updated_at
+    ELSE install_onboarding_profile.use_case_updated_at
+  END,
+  primary_role = CASE
+    WHEN ?10 = 1 AND (install_onboarding_profile.primary_role_updated_at IS NULL OR ?8 >= install_onboarding_profile.primary_role_updated_at)
+      THEN excluded.primary_role
+    ELSE install_onboarding_profile.primary_role
+  END,
+  primary_role_updated_at = CASE
+    WHEN ?10 = 1 AND (install_onboarding_profile.primary_role_updated_at IS NULL OR ?8 >= install_onboarding_profile.primary_role_updated_at)
+      THEN excluded.primary_role_updated_at
+    ELSE install_onboarding_profile.primary_role_updated_at
+  END,
+  company_size = CASE
+    WHEN ?11 = 1 AND (install_onboarding_profile.company_size_updated_at IS NULL OR ?8 >= install_onboarding_profile.company_size_updated_at)
+      THEN excluded.company_size
+    ELSE install_onboarding_profile.company_size
+  END,
+  company_size_updated_at = CASE
+    WHEN ?11 = 1 AND (install_onboarding_profile.company_size_updated_at IS NULL OR ?8 >= install_onboarding_profile.company_size_updated_at)
+      THEN excluded.company_size_updated_at
+    ELSE install_onboarding_profile.company_size_updated_at
+  END,
+  updated_at = MAX(install_onboarding_profile.updated_at, excluded.updated_at)
+RETURNING install_id`;
 
 /** One signed onboarding-profile sync request; every answer is a fixed code. */
 export async function onboardingProfileSync(
@@ -206,20 +248,25 @@ export async function onboardingProfileSync(
   const hasUseCase = Object.hasOwn(rawObj, "use_case") ? 1 : 0;
   const hasPrimaryRole = Object.hasOwn(rawObj, "primary_role") ? 1 : 0;
   const hasCompanySize = Object.hasOwn(rawObj, "company_size") ? 1 : 0;
+  const eventTs = Math.floor(body.ts);
 
-  await db
+  const committed = await db
     .prepare(UPSERT_PROFILE_SQL)
     .bind(
       install,
       body.use_case ?? null,
       body.primary_role ?? null,
       body.company_size ?? null,
-      now,
+      hasUseCase ? eventTs : null,
+      hasPrimaryRole ? eventTs : null,
+      hasCompanySize ? eventTs : null,
+      eventTs,
       hasUseCase,
       hasPrimaryRole,
       hasCompanySize,
     )
-    .run();
+    .first<{ install_id: string }>();
+  if (!committed) return reply(404, "install_not_found");
 
   return Response.json({ ok: true }, { status: 200, headers: noStore });
 }
