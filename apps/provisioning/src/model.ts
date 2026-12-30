@@ -1,5 +1,11 @@
 import { ownerEmailOf } from "@oa/provision/names";
 import {
+  isOnboardingCompanySize,
+  isOnboardingPrimaryRole,
+  isOnboardingUseCase,
+  type OnboardingProfile,
+} from "@oa/provision/onboarding-profile";
+import {
   type Auth,
   AuthProviderSchema,
   canonicalJson,
@@ -276,23 +282,66 @@ export async function ownerEmailFor(
   );
 }
 
+/** Batch-loads workspace onboarding profiles from install_onboarding_profile (cloud #1192). */
+export async function onboardingProfilesOf(
+  db: D1Database,
+  ids: string[],
+): Promise<Map<string, OnboardingProfile>> {
+  const out = new Map<string, OnboardingProfile>();
+  if (ids.length === 0) return out;
+  const placeholders = ids.map((_, idx) => `?${idx + 1}`).join(", ");
+  const rows = (
+    await db
+      .prepare(
+        `SELECT install_id, use_case, primary_role, company_size, updated_at
+         FROM install_onboarding_profile
+         WHERE install_id IN (${placeholders})`,
+      )
+      .bind(...ids)
+      .all<{
+        install_id: string;
+        use_case: string | null;
+        primary_role: string | null;
+        company_size: string | null;
+        updated_at: number;
+      }>()
+  ).results;
+  for (const r of rows) {
+    out.set(r.install_id, {
+      useCase: isOnboardingUseCase(r.use_case) ? r.use_case : null,
+      primaryRole: isOnboardingPrimaryRole(r.primary_role)
+        ? r.primary_role
+        : null,
+      companySize: isOnboardingCompanySize(r.company_size)
+        ? r.company_size
+        : null,
+      updatedAt: r.updated_at,
+    });
+  }
+  return out;
+}
+
 export async function detailOf(
   env: Env,
   row: StatusRow,
   showEmail: boolean,
-): Promise<InstallDetail> {
+): Promise<InstallDetail & { onboardingProfile?: OnboardingProfile }> {
   const now = Date.now();
-  const billing = (
-    await billingTiersOf(
+  const [billingMap, onboardingMap] = await Promise.all([
+    billingTiersOf(
       env,
       [row.install_id],
       new Map([[row.install_id, row.tier]]),
-    )
-  ).get(row.install_id);
+    ),
+    onboardingProfilesOf(env.PLATFORM_DB, [row.install_id]),
+  ]);
+  const billing = billingMap.get(row.install_id);
+  const onboardingProfile = onboardingMap.get(row.install_id);
   return {
     ...summaryOf(env, row),
     // R3 extension for the hosted admin. Older clients ignore this key.
     ...(row.topology === "shared" ? { topology: row.topology } : {}),
+    ...(onboardingProfile ? { onboardingProfile } : {}),
     billingTier: billing?.billingTier ?? null,
     billingStatus: billing?.billingStatus ?? null,
     ownerEmail: showEmail ? await ownerEmailFor(env, row) : null,

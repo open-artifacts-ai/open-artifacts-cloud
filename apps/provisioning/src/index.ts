@@ -14,6 +14,10 @@ import { sweepOAuthClientsAll } from "./auth/oauth/endpoints.js";
 import type { Env } from "./env.js";
 import { loginChange } from "./routes/login-change.js";
 import { lookupMembers, MEMBER_PATHS, memberSync } from "./routes/members.js";
+import {
+  ONBOARDING_PROFILE_PATH,
+  onboardingProfileSync,
+} from "./routes/onboarding-profile.js";
 import { OPTOUT_PATHS, optout } from "./routes/optouts.js";
 import { REFERRAL_GATE_PATHS, referralGate } from "./routes/referral-gate.js";
 import { flushReferralCredits } from "./routes/referrals.js";
@@ -54,17 +58,17 @@ export async function fixtureUse(req: Request, env: Env) {
 export class LoginChangeGate extends WorkerEntrypoint<Env> {
   override fetch(req: Request): Promise<Response> {
     if (req.url === ACTIVITY) return fixtureUse(req, this.env);
-    if (new URL(req.url).pathname.startsWith("/xshare/"))
-      return authorizeSharing(req, this.env);
+    const { pathname } = new URL(req.url);
+    if (pathname.startsWith("/xshare/")) return authorizeSharing(req, this.env);
     // The opt-out list (#2652) shares this entrypoint and its gate.
-    if (OPTOUT_PATHS.has(new URL(req.url).pathname))
-      return optout(req, this.env);
+    if (OPTOUT_PATHS.has(pathname)) return optout(req, this.env);
     // The member index (#849 Slice 3) shares it too.
-    if (MEMBER_PATHS.has(new URL(req.url).pathname))
-      return memberSync(req, this.env);
+    if (MEMBER_PATHS.has(pathname)) return memberSync(req, this.env);
     // An install's referral invites (cloud #881) too.
-    if (REFERRAL_GATE_PATHS.has(new URL(req.url).pathname))
-      return referralGate(req, this.env);
+    if (REFERRAL_GATE_PATHS.has(pathname)) return referralGate(req, this.env);
+    // Workspace onboarding profile sync (cloud #1192, oa #6109) too.
+    if (pathname === ONBOARDING_PROFILE_PATH)
+      return onboardingProfileSync(req, this.env);
     return loginChange(req, this.env);
   }
 }

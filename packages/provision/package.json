@@ -50,6 +50,12 @@
       "import": "./dist/telemetry.js",
       "default": "./dist/telemetry.js"
     },
+    "./onboarding-profile": {
+      "types": "./dist/onboarding-profile.d.ts",
+      "workerd": "./src/onboarding-profile.ts",
+      "import": "./dist/onboarding-profile.js",
+      "default": "./dist/onboarding-profile.js"
+    },
     "./auth-fonts": {
       "types": "./dist/auth-fonts.d.ts",
       "workerd": "./src/auth-fonts.ts",
