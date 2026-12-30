@@ -1,4 +1,8 @@
 import { RELEASE_EVENTS_HEADER } from "@oa/gh-oidc";
+import {
+  ONBOARDING_FILTER_UNSET,
+  type OnboardingProfile,
+} from "@oa/provision/onboarding-profile";
 import type { FleetTelemetrySummary } from "@oa/provision/telemetry";
 import {
   type AuditEntry,
@@ -41,6 +45,7 @@ import {
   loadInReach,
   loadJob,
   loadStatus,
+  onboardingProfilesOf,
   queryTag,
   reachSql,
   STATUS_SELECT,
@@ -173,6 +178,24 @@ export async function listInstalls(a: HandlerArgs): Promise<RouteResult> {
     where.push("st.source = ?");
     binds.push(query.source);
   }
+  const onboardingFilters = [
+    ["use_case", query.use_case],
+    ["primary_role", query.primary_role],
+    ["company_size", query.company_size],
+  ] as const;
+  for (const [col, val] of onboardingFilters) {
+    if (!val) continue;
+    if (val === ONBOARDING_FILTER_UNSET) {
+      where.push(
+        `NOT EXISTS (SELECT 1 FROM install_onboarding_profile op WHERE op.install_id = st.install_id AND op.${col} IS NOT NULL)`,
+      );
+    } else {
+      where.push(
+        `EXISTS (SELECT 1 FROM install_onboarding_profile op WHERE op.install_id = st.install_id AND op.${col} = ?)`,
+      );
+      binds.push(val);
+    }
+  }
   if (query.q) {
     // A substring, case-insensitive, of the slug, the id or a stored host;
     // no LIKE wildcards. The owner email too, but only for a caller who may
@@ -192,6 +215,9 @@ export async function listInstalls(a: HandlerArgs): Promise<RouteResult> {
     state: query.state,
     source: query.source,
     q: query.q,
+    use_case: query.use_case,
+    primary_role: query.primary_role,
+    company_size: query.company_size,
   });
   if (query.cursor) {
     const [at, id] = decodeCursor(String(query.cursor), CreatedCursor, tag);
@@ -209,25 +235,30 @@ export async function listInstalls(a: HandlerArgs): Promise<RouteResult> {
       .all<StatusRow>()
   ).results;
   const page = rows.slice(0, n);
-  const billing = await billingTiersOf(
-    a.env,
-    page.map((x) => x.install_id),
-    new Map(page.map((x) => [x.install_id, x.tier])),
-  );
-  const telemetry = await telemetrySummariesOf(
-    a.env,
-    page.map((x) => x.install_id),
-  );
-  const items: (InstallSummary & { telemetry?: FleetTelemetrySummary })[] =
-    page.map((x) => {
-      const t = telemetry.get(x.install_id);
-      return {
-        ...summaryOf(a.env, x),
-        billingTier: billing.get(x.install_id)?.billingTier ?? null,
-        billingStatus: billing.get(x.install_id)?.billingStatus ?? null,
-        ...(t ? { telemetry: t } : {}),
-      };
-    });
+  const pageIds = page.map((x) => x.install_id);
+  const [billing, telemetry, onboarding] = await Promise.all([
+    billingTiersOf(
+      a.env,
+      pageIds,
+      new Map(page.map((x) => [x.install_id, x.tier])),
+    ),
+    telemetrySummariesOf(a.env, pageIds),
+    onboardingProfilesOf(a.env.PLATFORM_DB, pageIds),
+  ]);
+  const items: (InstallSummary & {
+    telemetry?: FleetTelemetrySummary;
+    onboardingProfile?: OnboardingProfile;
+  })[] = page.map((x) => {
+    const t = telemetry.get(x.install_id);
+    const op = onboarding.get(x.install_id);
+    return {
+      ...summaryOf(a.env, x),
+      billingTier: billing.get(x.install_id)?.billingTier ?? null,
+      billingStatus: billing.get(x.install_id)?.billingStatus ?? null,
+      ...(t ? { telemetry: t } : {}),
+      ...(op ? { onboardingProfile: op } : {}),
+    };
+  });
   const last = rows.length > n ? rows[n - 1] : undefined;
   return ok({
     items,

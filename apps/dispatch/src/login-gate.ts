@@ -6,7 +6,7 @@
 //
 // The gate is the identity: it sets x-oa-gate-install to its own install; the
 // body names no install. It forwards fixed routes (POST /login-domains, the two /optouts/* ones,
-// /members/sync and the four /referrals/* ones), and
+// /members/sync, the four /referrals/* ones, and /onboarding/profile), and
 // only the content type and the install's Ed25519 assertion headers.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import {
@@ -49,11 +49,14 @@ export const REFERRAL_GATE_PATHS = [
   "/referrals/revoke",
   "/referrals/qualify",
 ] as const;
+/** Workspace owner Screen 2 onboarding profile sync (cloud #1192, oa #6109). */
+export const ONBOARDING_PROFILE_GATE_PATH = "/onboarding/profile";
 const GATE_PATHS: ReadonlySet<string> = new Set([
   LOGIN_GATE_PATH,
   ...OPTOUT_GATE_PATHS,
   MEMBER_GATE_PATH,
   ...REFERRAL_GATE_PATHS,
+  ONBOARDING_PROFILE_GATE_PATH,
 ]);
 
 const FORWARD = ["content-type", "x-oa-kid", "x-oa-sig"] as const;

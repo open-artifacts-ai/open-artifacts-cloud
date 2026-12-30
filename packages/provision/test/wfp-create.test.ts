@@ -3710,6 +3710,8 @@ describe("H-T4b round 1", () => {
       // the tenant configuration contract and service-binding helpers.
       // "./telemetry" (cloud #1132) is pure Web Crypto + metadata-only schema
       // sanitization for install observability (no node:*, no gates).
+      // "./onboarding-profile" (cloud #1192) is pure TS allowlists and types
+      // for workspace onboarding profile sync and Fleet filtering.
       // "./auth-ui", "./auth-marks" and "./auth-fonts" (open-artifacts#5959)
       // are static markup, styles and font bytes for the public pages.
       expect(Object.keys(pkg.exports)).toEqual([
@@ -3720,10 +3722,14 @@ describe("H-T4b round 1", () => {
         "./versions",
         "./shared",
         "./telemetry",
+        "./onboarding-profile",
         "./auth-fonts",
         "./auth-ui",
         "./auth-marks",
       ]);
+      expect(pkg.exports["./onboarding-profile"].import).toBe(
+        "./dist/onboarding-profile.js",
+      );
       expect(pkg.exports["./telemetry"].import).toBe("./dist/telemetry.js");
       expect(pkg.exports["./shared"].import).toBe("./dist/shared.js");
       expect(pkg.exports["./versions"].import).toBe("./dist/versions.js");

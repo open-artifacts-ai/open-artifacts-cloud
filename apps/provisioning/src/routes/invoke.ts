@@ -1,4 +1,9 @@
 import {
+  ONBOARDING_COMPANY_SIZE_FILTERS,
+  ONBOARDING_PRIMARY_ROLE_FILTERS,
+  ONBOARDING_USE_CASE_FILTERS,
+} from "@oa/provision/onboarding-profile";
+import {
   type AdminToolName,
   type ApiRouteId,
   authorize,
@@ -79,14 +84,22 @@ export const bodyKeys = (def: RouteDef): ReadonlySet<string> =>
 
 /**
  * Query keys this Worker takes beside the contract's, parsed in the same
- * schema step (after the rate limit and authz): R15's `wait` (cloud #264,
+ * schema step (after the rate limit and authz): R2's onboarding profile
+ * segmentation filters (cloud #1192), R15's `wait` (cloud #264,
  * services/job-wait.ts) and R16's `version` (cloud #641, O(1) single-version lookup).
  */
+const R2_QUERY = z.object({
+  use_case: z.enum(ONBOARDING_USE_CASE_FILTERS).optional(),
+  primary_role: z.enum(ONBOARDING_PRIMARY_ROLE_FILTERS).optional(),
+  company_size: z.enum(ONBOARDING_COMPANY_SIZE_FILTERS).optional(),
+});
+
 const R16_QUERY = z.object({
   version: z.string().min(1).max(64).optional(),
 });
 
 const CLOUD_QUERY: Partial<Record<ApiRouteId, z.ZodObject<z.ZodRawShape>>> = {
+  R2: R2_QUERY,
   R16: R16_QUERY,
 };
 

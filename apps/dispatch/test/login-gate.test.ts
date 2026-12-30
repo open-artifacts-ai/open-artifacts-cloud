@@ -6,6 +6,7 @@ import {
   type LoginGateEnv,
   type LoginGateProps,
   loginProps,
+  ONBOARDING_PROFILE_GATE_PATH,
   passLoginGate,
 } from "../src/login-gate.js";
 
@@ -288,5 +289,56 @@ describe("LoginGate referral routes (cloud #881)", () => {
     );
     expect(get.status).toBe(404);
     expect(g.got).toHaveLength(0);
+  });
+});
+
+describe("LoginGate onboarding profile route (cloud #1192)", () => {
+  it("forwards POST /onboarding/profile with gate install and assertion headers, and 404s GET, query strings, and neighbours", async () => {
+    const { env, got } = world();
+    const body = {
+      ts: 1,
+      nonce: "n".repeat(16),
+      use_case: "team_docs",
+      primary_role: "engineering",
+      company_size: "11_50",
+    };
+    const r = await passLoginGate(
+      post(ONBOARDING_PROFILE_GATE_PATH, body, {
+        "x-oa-kid": "kid1",
+        "x-oa-sig": "sig1",
+        "x-oa-gate-install": B,
+        "cf-connecting-ip": "1.2.3.4",
+        authorization: "Bearer secret",
+        cookie: "s=1",
+      }),
+      props,
+      env,
+    );
+    expect(r.status).toBe(202);
+    expect(got).toHaveLength(1);
+    expect(got[0]?.url).toBe(`${LOGIN_ORIGIN}${ONBOARDING_PROFILE_GATE_PATH}`);
+    expect(got[0]?.method).toBe("POST");
+    expect(got[0]?.body).toBe(JSON.stringify(body));
+    expect(got[0]?.headers).toEqual({
+      "content-type": "application/json",
+      "x-oa-kid": "kid1",
+      "x-oa-sig": "sig1",
+      "x-oa-gate-install": A,
+    });
+
+    for (const bad of [
+      new Request(`https://anything.example${ONBOARDING_PROFILE_GATE_PATH}`),
+      post(`${ONBOARDING_PROFILE_GATE_PATH}?x=1`, body),
+      post(`${ONBOARDING_PROFILE_GATE_PATH}/`, body),
+      post("/onboarding", body),
+      post("/onboarding/other", body),
+    ]) {
+      const w = world();
+      expect(await err(await passLoginGate(bad, props, w.env))).toEqual({
+        status: 404,
+        error: "not_found",
+      });
+      expect(w.got).toHaveLength(0);
+    }
   });
 });

@@ -30,6 +30,7 @@
     "0026_platform_locks.sql": "aa193a5ee4d2d8510bc8b94cda70614ee0872bfe44726be4710d9f0fd1606602",
     "0027_install_telemetry.sql": "6a01b658e64d1abff5f7ec9a45362f70f7ad273f6be644f80227004dbc22460c",
     "0028_referral_grants_invitee_credits.sql": "ce3018ac8b9f0aeb9f9cdd0b17b1d4a12cb7fff91d6900a6a372577dbdc3c2ea",
-    "0029_paid_signup_intents.sql": "47941cee7eaf45070314c600571565a0805f42c5fbc730d2487378c32184dbd6"
+    "0029_paid_signup_intents.sql": "47941cee7eaf45070314c600571565a0805f42c5fbc730d2487378c32184dbd6",
+    "0030_install_onboarding_profile.sql": "459efc85a54bbd7995d404b45b589cc9975f9ea554bed093b910e40638a373b7"
   }
 }
