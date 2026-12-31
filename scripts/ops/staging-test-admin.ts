@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { viewDispatchedRunLog, watchDispatchedRun } from "./gh-watch-run.ts";
 
 const execFile = promisify(execFileCb);
 const REPO = "open-artifacts-ai/open-artifacts-cloud";
@@ -139,8 +140,8 @@ async function main(): Promise<void> {
     ).trim();
   }
   if (!id) throw new Error("the dispatched run did not appear");
-  await gh("run", "watch", id, "-R", REPO, "--exit-status");
-  const got = parseLog(await gh("run", "view", id, "-R", REPO, "--log"));
+  await watchDispatchedRun(gh, id, REPO);
+  const got = parseLog(await viewDispatchedRunLog(gh, id, REPO));
   if (!got) throw new Error(`run ${id}: no sealed session in its log`);
   const sid = openSealedNode(privateKey, got.sealed);
   const dir = mkdtempSync(join(tmpdir(), "oa-test-admin-"));
