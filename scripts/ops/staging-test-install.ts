@@ -35,6 +35,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
+import { viewDispatchedRunLog, watchDispatchedRun } from "./gh-watch-run.ts";
 import {
   type ApproveFixtureBusOptions,
   approveFixtureBusInBrowser,
@@ -1503,6 +1504,7 @@ export type Deps = {
     options?: SpawnOptionsWithoutStdio,
   ) => ReturnType<typeof spawn>;
   fetch: typeof fetch;
+  wait?: (ms: number) => Promise<void>;
   now: () => number;
   requestId: () => string;
   tmp: string;
@@ -1548,8 +1550,12 @@ async function dispatchAndWait(
   fields: Record<string, string>,
 ): Promise<{ id: string; log: string }> {
   const id = await dispatchWorkflow(d, fields);
-  await d.gh("run", "watch", id, "-R", REPO, "--exit-status");
-  return { id, log: await d.gh("run", "view", id, "-R", REPO, "--log") };
+  const watchOpts = d.wait ? { wait: d.wait } : undefined;
+  await watchDispatchedRun(d.gh, id, REPO, watchOpts);
+  return {
+    id,
+    log: await viewDispatchedRunLog(d.gh, id, REPO, watchOpts),
+  };
 }
 
 export async function main(argv: readonly string[], d: Deps): Promise<number> {
@@ -1927,16 +1933,17 @@ export async function main(argv: readonly string[], d: Deps): Promise<number> {
   receipt = { ...receipt, runId };
   writeReceipt(receiptDir, receipt);
 
+  const watchOpts = d.wait ? { wait: d.wait } : undefined;
   let watchErr: unknown;
   try {
-    await d.gh("run", "watch", runId, "-R", REPO, "--exit-status");
+    await watchDispatchedRun(d.gh, runId, REPO, watchOpts);
   } catch (e) {
     watchErr = e;
   }
 
   let log = "";
   try {
-    log = await d.gh("run", "view", runId, "-R", REPO, "--log");
+    log = await viewDispatchedRunLog(d.gh, runId, REPO, watchOpts);
   } catch (logErr) {
     if (watchErr) throw watchErr;
     throw logErr;

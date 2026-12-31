@@ -800,6 +800,32 @@ describe("main, with gh and fetch mocked", () => {
     // The directory was set up before the mint; no config went in it.
     expect(readdirSync(d.mcpBase)).toEqual([]);
   });
+
+  it("retries transient GitHub run-lookup 404s on gh run watch after dispatch", async () => {
+    const { d, lines } = deps();
+    const baseGh = d.gh;
+    const waited: number[] = [];
+    let watchAttempts = 0;
+    d.wait = async (ms) => {
+      waited.push(ms);
+    };
+    d.gh = async (...a: string[]) => {
+      if (a[0] === "run" && a[1] === "watch") {
+        watchAttempts++;
+        if (watchAttempts <= 2) {
+          throw new Error(
+            "Command failed: gh run watch 4242 -R open-artifacts-ai/open-artifacts-cloud --exit-status\nfailed to get run: HTTP 404: Not Found (https://api.github.com/repos/open-artifacts-ai/open-artifacts-cloud/actions/runs/4242?exclude_pull_requests=true)\n",
+          );
+        }
+      }
+      return baseGh(...a);
+    };
+
+    expect(await main([], d)).toBe(0);
+    expect(watchAttempts).toBe(3);
+    expect(waited).toEqual([500, 1000]);
+    expect(JSON.parse(lines[0] as string).run).toBe("4242");
+  });
 });
 
 // Cloud #264: the upgrade mode. rl-agents follows staging's release; the

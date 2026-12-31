@@ -253,6 +253,9 @@ OVERLAY_ONLY=(
   # Operator custom-subdomain CLI and tests (cloud #1090).
   scripts/ops/custom-domain.ts
   scripts/ops/custom-domain.test.ts
+  # Shared GitHub Actions post-dispatch run-lookup 404 retry helper and tests.
+  scripts/ops/gh-watch-run.ts
+  scripts/ops/gh-watch-run.test.ts
 )
 
 die() { echo "equivalence: $*" >&2; exit 1; }

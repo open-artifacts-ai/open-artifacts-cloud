@@ -1070,6 +1070,86 @@ describe("main", () => {
     expect(existsSync(receiptFile)).toBe(false);
   });
 
+  it("retries transient GitHub run-lookup 404s on --delete watch before purging and removing the receipt", async () => {
+    const lines: string[] = [];
+    const waited: number[] = [];
+    const receiptFile = join(receiptBase, "t-watch404.json");
+    const runId = "52958628932";
+    let sealedOut = "";
+    let deleteWatchAttempts = 0;
+    const gh = vi.fn(async (...args: string[]) => {
+      if (args[0] === "api") {
+        const rec = args.find((a) => a.startsWith("inputs[recipient_key]="));
+        if (rec) {
+          const pub = rec.slice("inputs[recipient_key]=".length);
+          sealedOut = sealFor(pub, JSON.stringify({ hookKey: "plain-hk-404" }));
+          return "52958628931\n";
+        }
+        return `${runId}\n`;
+      }
+      if (args[0] === "run" && args[1] === "watch") {
+        if (args[2] === runId) {
+          deleteWatchAttempts++;
+          if (deleteWatchAttempts <= 2) {
+            throw new Error(
+              `Command failed: gh run watch ${runId} -R open-artifacts-ai/open-artifacts-cloud --exit-status\nfailed to get run: HTTP 404: Not Found (https://api.github.com/repos/open-artifacts-ai/open-artifacts-cloud/actions/runs/${runId}?exclude_pull_requests=true)\n`,
+            );
+          }
+        }
+        return "";
+      }
+      if (args[0] === "run" && args[1] === "view") {
+        if (args[2] === "52958628931") {
+          return [
+            "test-install-id: iwatch404123",
+            "test-install-repo-id: 4242",
+            "test-install-slug: t-watch404",
+            "test-install-app-host: t-watch404.open-artifacts-staging.app",
+            "test-install-version: 0.271.1",
+            "test-install-create-job: job-c1",
+            "test-install-creds-job: job-k1",
+            `test-install-sealed: ${sealedOut}`,
+          ].join("\n");
+        }
+        return [
+          "test-install-id: iwatch404123",
+          "test-install-slug: t-watch404",
+          "test-install-purged: true",
+        ].join("\n");
+      }
+      throw new Error(`unexpected gh: ${args.join(" ")}`);
+    });
+    const deps: Deps = {
+      gh,
+      docker: vi.fn(async () => ""),
+      spawnDocker: vi.fn(),
+      fetch: vi.fn(),
+      wait: async (ms) => {
+        waited.push(ms);
+      },
+      now: () => 1_700_000_000_000,
+      requestId: () => "rid-watch404",
+      tmp,
+      receiptBase,
+      log: (l) => lines.push(l),
+      memberState: vi.fn(async () => "/tmp/fake-watch404-state.json"),
+    };
+
+    expect(await main(["--slug", "t-watch404"], deps)).toBe(0);
+    expect(existsSync(receiptFile)).toBe(true);
+
+    expect(await main(["--slug", "t-watch404", "--delete"], deps)).toBe(0);
+    expect(deleteWatchAttempts).toBe(3);
+    expect(waited).toEqual([500, 1000]);
+    expect(JSON.parse(lines[1] ?? "{}")).toEqual({
+      deleted: "t-watch404",
+      purged: true,
+      installId: "iwatch404123",
+      run: runId,
+    });
+    expect(existsSync(receiptFile)).toBe(false);
+  });
+
   it("retains purge state when Docker volume removal fails on a --bus fixture and finishes local cleanup on retry without re-purging", async () => {
     const lines: string[] = [];
     const receiptFile = join(receiptBase, "t-vol.json");

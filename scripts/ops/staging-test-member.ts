@@ -18,6 +18,7 @@ import { basename, dirname, join } from "node:path";
 import { setTimeout as retryDelay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { viewDispatchedRunLog, watchDispatchedRun } from "./gh-watch-run.ts";
 import { proveStagingHook } from "./staging-hook-probe.ts";
 import { openSealedNode } from "./staging-test-admin.ts";
 
@@ -381,8 +382,9 @@ async function dispatchAndWait(
   // A run id names files; only digits.
   if (!/^\d+$/.test(id))
     throw new Error("the dispatched run's id is not a number");
-  await d.gh("run", "watch", id, "-R", REPO, "--exit-status");
-  return { id, log: await d.gh("run", "view", id, "-R", REPO, "--log") };
+  const watchOpts = d.wait ? { wait: d.wait } : undefined;
+  await watchDispatchedRun(d.gh, id, REPO, watchOpts);
+  return { id, log: await viewDispatchedRunLog(d.gh, id, REPO, watchOpts) };
 }
 
 export async function main(argv: readonly string[], d: Deps): Promise<number> {
