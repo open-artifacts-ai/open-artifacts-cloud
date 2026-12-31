@@ -54,7 +54,8 @@ jq -e --arg app "$app" '
     all((.script_name == null or .script_name == $app) and .environment == null and .dispatch_namespace == null)) and
   ($s.ratelimits | map(.namespace_id) | sort) == [range(900301;900308) | tostring] and
   ($s.kv_namespaces // []) == [] and ($s.d1_databases // []) == [] and
-  ($s.dispatch_namespaces // []) == [] and ($s.vars // {}) == {} and
+  ($s.dispatch_namespaces // []) == [] and
+  $s.vars == {AI_GATEWAY_ID:"oa-staging"} and
   ($s.queues // null) == null and ($s.workflows // []) == [] and
   ($s.hyperdrive // []) == [] and ($s.analytics_engine_datasets // []) == [] and
   ($s.mtls_certificates // []) == [] and ($s.secrets_store_secrets // []) == [] and
@@ -83,6 +84,7 @@ probe() {
     def oftype($type): [$b[] | select(.type == $type)];
     ([
       ["service","TENANT_CONFIG"], ["ai","AI"],
+      ["plain_text","AI_GATEWAY_ID"],
       ["vectorize","RECALL_INDEX"], ["vectorize","LIBRARY_BENCH_INDEX"],
       ["r2_bucket","FILES"], ["assets","ASSETS"], ["browser","BROWSER"],
       ["images","IMAGES"], ["send_email","EMAIL"],
@@ -91,6 +93,8 @@ probe() {
     ]) as $allowed |
     ($b | length == (map(.name) | unique | length)) and
     ($b | all([.type, .name] as $pair | $allowed | any(. == $pair))) and
+    (oftype("plain_text") |
+      all(.name == "AI_GATEWAY_ID" and .text == "oa-staging")) and
     (oftype("r2_bucket") |
       length == 1 and
       all(.name == "FILES" and .bucket_name == "oa-s-redline-files" and .jurisdiction == null)) and

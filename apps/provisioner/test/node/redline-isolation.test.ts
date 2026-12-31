@@ -25,6 +25,8 @@ it("keeps test hooks, storage and wake access isolated from both ordinary Worker
     ],
   });
   expect(s.routes).toBeUndefined();
+  expect(s.vars).toEqual({ AI_GATEWAY_ID: "oa-staging" });
+  expect(s.vars.AI_GATEWAY_ID).not.toBe("oa-prod");
   expect(s.vectorize).toEqual([
     { binding: "RECALL_INDEX", index_name: "oa-s-redline-recall" },
     {

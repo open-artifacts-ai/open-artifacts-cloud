@@ -37,6 +37,7 @@ const fullBindings = [
     index_name: "oa-s-library-bench-bge-384",
   },
   { name: "AI", type: "ai" },
+  { name: "AI_GATEWAY_ID", type: "plain_text", text: "oa-staging" },
   { name: "ASSETS", type: "assets" },
   { name: "BROWSER", type: "browser" },
   { name: "IMAGES", type: "images" },
@@ -104,8 +105,12 @@ function run(
 
 describe("the isolated red-line Worker's release", () => {
   it("probes read-only, bundles without deploying, then deploys the exact tag (both bootstrap subset and full bindings)", () => {
+    const preRolloutFullBindings = fullBindings.filter(
+      (b) => b.name !== "AI_GATEWAY_ID",
+    );
     for (const live of [
       coreBindings,
+      preRolloutFullBindings,
       fullBindings,
       fullBindings.map((b) =>
         b.type === "service" ? { ...b, environment: "production" } : b,
@@ -215,6 +220,22 @@ describe("the isolated red-line Worker's release", () => {
     ["extra secret", { name: "SECRET_KEY", type: "secret_text" }],
     ["extra plain_text var", { name: "OA_ENV", type: "plain_text", text: "x" }],
     [
+      "AI_GATEWAY_ID points at prod",
+      { name: "AI_GATEWAY_ID", type: "plain_text", text: "oa-prod" },
+    ],
+    [
+      "AI_GATEWAY_ID empty text",
+      { name: "AI_GATEWAY_ID", type: "plain_text", text: "" },
+    ],
+    [
+      "AI_GATEWAY_ID missing text",
+      { name: "AI_GATEWAY_ID", type: "plain_text" },
+    ],
+    [
+      "AI_GATEWAY_ID as secret_text",
+      { name: "AI_GATEWAY_ID", type: "secret_text" },
+    ],
+    [
       "extra R2 bucket",
       {
         name: "OTHER_FILES",
@@ -273,12 +294,14 @@ describe("the isolated red-line Worker's release", () => {
   ])(
     "rejects any extra or forbidden live binding (%s) before deploy",
     (_label, extra) => {
-      const r = run("--release", {
-        SETTINGS: ok({ bindings: [...coreBindings, extra] }),
-      });
-      expect(r.code).not.toBe(0);
-      expect(r.err).toContain("wrong bindings");
-      expect(r.deploys).toEqual([]);
+      for (const mode of ["--probe", "--release"]) {
+        const r = run(mode, {
+          SETTINGS: ok({ bindings: [...coreBindings, extra] }),
+        });
+        expect(r.code).not.toBe(0);
+        expect(r.err).toContain("wrong bindings");
+        expect(r.deploys).toEqual([]);
+      }
     },
   );
 
@@ -395,6 +418,36 @@ describe("the isolated red-line Worker's release", () => {
         c.env.staging.dispatch_namespaces = [
           { binding: "DISPATCHER", namespace: "oa-staging" },
         ];
+      },
+    ],
+    [
+      "AI_GATEWAY_ID missing (vars deleted)",
+      (c: ReturnType<typeof cloneCfg>) => {
+        delete c.env.staging.vars;
+      },
+    ],
+    [
+      "AI_GATEWAY_ID missing (empty vars)",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.vars = {};
+      },
+    ],
+    [
+      "AI_GATEWAY_ID points at prod",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.vars.AI_GATEWAY_ID = "oa-prod";
+      },
+    ],
+    [
+      "extra staging var",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.vars.EXTRA_VAR = "1";
+      },
+    ],
+    [
+      "top-level vars present",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.vars = { AI_GATEWAY_ID: "oa-staging" };
       },
     ],
     [

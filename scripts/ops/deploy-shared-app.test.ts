@@ -652,6 +652,7 @@ describe("isolated staging release readback", () => {
     },
     { type: "r2_bucket", name: "FILES", bucket_name: "oa-s-redline-files" },
     { type: "ai", name: "AI" },
+    { type: "plain_text", name: "AI_GATEWAY_ID", text: "oa-staging" },
     {
       type: "vectorize",
       name: "RECALL_INDEX",
@@ -684,6 +685,7 @@ describe("isolated staging release readback", () => {
     mode: string,
     over: Record<string, string> = {},
     live: unknown[] = bindings,
+    cfgContent?: string,
   ) {
     const sb = sandbox({
       curl: `
@@ -709,6 +711,7 @@ describe("isolated staging release readback", () => {
       "scripts/ci/worker-tag.sh",
     ])
       write(join(sb.dir, path), readFileSync(join(root, path), "utf8"));
+    if (cfgContent !== undefined) write(join(sb.dir, config), cfgContent);
     write(
       join(sb.dir, "apps/server/src/version.gen.ts"),
       'export const VERSION = "0.911.0";',
@@ -804,6 +807,52 @@ describe("isolated staging release readback", () => {
         ...over,
       });
       expect(read("--after", {}, wrong).code).toBe(1);
+    }
+  });
+  it("allows pre-rollout omission of AI_GATEWAY_ID on --before and requires exact oa-staging on --after", () => {
+    const withoutGateway = bindings.filter((b) => b.name !== "AI_GATEWAY_ID");
+    expect(read("--before", {}, withoutGateway).code).toBe(0);
+    expect(read("--before", {}, bindings).code).toBe(0);
+    expect(read("--after", {}, withoutGateway).code).toBe(1);
+    expect(read("--after", {}, bindings).code).toBe(0);
+    for (const bad of [
+      change("AI_GATEWAY_ID", { text: "oa-prod" }),
+      change("AI_GATEWAY_ID", { text: "" }),
+      bindings.map((b) =>
+        b.name === "AI_GATEWAY_ID"
+          ? { type: "plain_text", name: "AI_GATEWAY_ID" }
+          : b,
+      ),
+      change("AI_GATEWAY_ID", { type: "secret_text" }),
+      [
+        ...bindings,
+        { type: "plain_text", name: "EXTRA_VAR", text: "oa-staging" },
+      ],
+      [...bindings, { type: "secret_text", name: "EXTRA_SECRET" }],
+    ]) {
+      expect(read("--before", {}, bad).code).toBe(1);
+      expect(read("--after", {}, bad).code).toBe(1);
+    }
+    const rawRedlineCfg = JSON.parse(readFileSync(join(root, config), "utf8"));
+    for (const mutate of [
+      (c: typeof rawRedlineCfg) => {
+        delete c.env.staging.vars;
+      },
+      (c: typeof rawRedlineCfg) => {
+        c.env.staging.vars = { AI_GATEWAY_ID: "oa-prod" };
+      },
+      (c: typeof rawRedlineCfg) => {
+        c.env.staging.vars = { AI_GATEWAY_ID: "oa-staging", EXTRA: "1" };
+      },
+      (c: typeof rawRedlineCfg) => {
+        c.vars = { AI_GATEWAY_ID: "oa-staging" };
+      },
+    ]) {
+      const drifted = structuredClone(rawRedlineCfg);
+      mutate(drifted);
+      const serialized = JSON.stringify(drifted);
+      expect(read("--before", {}, bindings, serialized).code).toBe(1);
+      expect(read("--after", {}, bindings, serialized).code).toBe(1);
     }
   });
   it.each(
