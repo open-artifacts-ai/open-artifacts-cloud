@@ -36,6 +36,16 @@ jq -e --arg app "$app" --arg mode "$1" --slurpfile config "$cfg" '
   $config[0].env.staging as $s |
   .result.bindings as $b |
   def oftype($type): [$b[] | select(.type == $type)];
+  ([
+    ["service","TENANT_CONFIG"], ["ai","AI"],
+    ["vectorize","RECALL_INDEX"], ["vectorize","LIBRARY_BENCH_INDEX"],
+    ["r2_bucket","FILES"], ["assets","ASSETS"], ["browser","BROWSER"],
+    ["images","IMAGES"], ["send_email","EMAIL"],
+    ($s.ratelimits[] | ["ratelimit",.name]),
+    ($s.durable_objects.bindings[] | ["durable_object_namespace",.name])
+  ]) as $base |
+  ($base + [["plain_text","AI_GATEWAY_ID"]]) as $with_gateway |
+  ($b | map([.type,.name]) | sort) as $actual |
   ($config[0] | .workers_dev == false and .preview_urls == false
     and .route == null and (.routes // []) == []
     and (.vars // {}) == {} and (.env | keys) == ["staging"]) and
@@ -59,16 +69,6 @@ jq -e --arg app "$app" --arg mode "$1" --slurpfile config "$cfg" '
   # The complete inventory rejects any extra type, including a secret,
   # unexpected text override, KV namespace, alternate database or dispatch namespace.
   # --before allows pre-rollout omission of AI_GATEWAY_ID; --after requires it.
-  ([
-    ["service","TENANT_CONFIG"], ["ai","AI"],
-    ["vectorize","RECALL_INDEX"], ["vectorize","LIBRARY_BENCH_INDEX"],
-    ["r2_bucket","FILES"], ["assets","ASSETS"], ["browser","BROWSER"],
-    ["images","IMAGES"], ["send_email","EMAIL"],
-    ($s.ratelimits[] | ["ratelimit",.name]),
-    ($s.durable_objects.bindings[] | ["durable_object_namespace",.name])
-  ]) as $base |
-  ($base + [["plain_text","AI_GATEWAY_ID"]]) as $with_gateway |
-  ($b | map([.type,.name]) | sort) as $actual |
   (if $mode == "--after" then
     $actual == ($with_gateway | sort)
   else
