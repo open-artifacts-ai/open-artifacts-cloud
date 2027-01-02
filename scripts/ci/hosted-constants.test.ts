@@ -92,7 +92,6 @@ describe(".github/hosted/<env>.json", () => {
     expect(Object.keys(read("staging")).sort()).toEqual(
       [
         ...keysFor("staging"),
-        "custom_domains_deploy",
         "microsoft_client_id",
         ...STRIPE_KEYS,
         ...STRIPE_YEARLY_KEYS,
@@ -396,9 +395,7 @@ describe("hosted-constants.sh", () => {
           // both staging and prod pin their portal configuration (#2208, #1014)
           // and broker Microsoft Entra ID client id (open-artifacts#3087)
           2 +
-          // prod: PROD_SIGNUP_DEPLOY + PROD_MCP_GATEWAY_DEPLOY;
-          // staging: CUSTOM_DOMAINS_DEPLOY (cloud #1090)
-          (env === "prod" ? 2 : 1) +
+          (env === "prod" ? 2 : 0) +
           1,
       );
     }
@@ -780,20 +777,10 @@ describe("hosted-constants.sh", () => {
     expect(load(PROD(), "dev").code).toBe(2);
   });
 
-  it("custom_domains_deploy is on in staging, absent in prod, and optional + validated as on/off when present in both envs (cloud #1090)", () => {
-    expect(read("staging").custom_domains_deploy).toBe("on");
-    expect(load(read("staging"), "staging").ghEnv).toContain(
-      "CUSTOM_DOMAINS_DEPLOY=on\n",
-    );
-    expect(read("prod")).not.toHaveProperty("custom_domains_deploy");
-    expect(load(read("prod"), "prod").ghEnv).not.toContain(
-      "CUSTOM_DOMAINS_DEPLOY",
-    );
+  it("custom_domains_deploy is optional (absent by default), validated as on/off when present, in both envs (cloud #1090)", () => {
     for (const env of ["staging", "prod"] as const) {
-      const { custom_domains_deploy: _, ...without } = read(env);
-      const absent = load(without, env);
-      expect(absent.code, absent.err).toBe(0);
-      expect(absent.ghEnv).not.toContain("CUSTOM_DOMAINS_DEPLOY");
+      expect(read(env)).not.toHaveProperty("custom_domains_deploy");
+      expect(load(read(env), env).ghEnv).not.toContain("CUSTOM_DOMAINS_DEPLOY");
       const off = load({ ...read(env), custom_domains_deploy: "off" }, env);
       expect(off.code, off.err).toBe(0);
       expect(off.ghEnv).toContain("CUSTOM_DOMAINS_DEPLOY=off\n");
