@@ -64,6 +64,8 @@ case "$path" in
       ok "$(cat "$f" 2>/dev/null || echo "$body")"
     elif [ -f "$f" ]; then
       ok "$(cat "$f")"
+    elif [ -f "$STATE/fallback-origin-err-$z.json" ]; then
+      cat "$STATE/fallback-origin-err-$z.json"
     else
       echo '{"success":false,"errors":[{"code":1436,"message":"Custom Hostname Fallback Origin not found"}]}'
     fi ;;
@@ -692,6 +694,52 @@ describe("hosted-zones.sh", () => {
         "applied and read back: matches the expected set",
       );
       clean(apply);
+    });
+
+    it("treats Cloudflare error 1551 (Resource not found.) as unset fallback_origin, while still refusing unrelated errors", () => {
+      const notFound1551 = {
+        [`fallback-origin-err-${APPZ}.json`]:
+          '{"success":false,"errors":[{"code":1551,"message":"Resource not found."}]}',
+      };
+      const plan = setup(notFound1551).run("plan", "prod", {
+        CUSTOM_DOMAINS_DEPLOY: "on",
+      });
+      expect(plan.code, plan.err).toBe(0);
+      expect(plan.writes).toEqual([]);
+      expect(plan.out).toContain(
+        "open-artifacts.app: set fallback_origin -> fallback.open-artifacts.app",
+      );
+
+      const apply = setup(notFound1551).run("apply", "prod", {
+        CUSTOM_DOMAINS_DEPLOY: "on",
+      });
+      expect(apply.code, apply.err).toBe(0);
+      expect(apply.writes).toContain(
+        `WRITE PUT /zones/${APPZ}/custom_hostnames/fallback_origin {"origin":"fallback.open-artifacts.app"}`,
+      );
+      expect(apply.out).toContain(
+        "applied and read back: matches the expected set",
+      );
+      clean(apply);
+
+      for (const [code, message] of [
+        [9109, "Invalid access token"],
+        [1406, "Custom Hostnames not enabled for this zone"],
+        [10000, "Authentication error"],
+      ] as const) {
+        const refused = setup({
+          ...DONE,
+          [`fallback-${APPZ}.json`]: WILD,
+          [`fallback-origin-err-${APPZ}.json`]: JSON.stringify({
+            success: false,
+            errors: [{ code, message }],
+          }),
+        }).run("apply", "prod", { CUSTOM_DOMAINS_DEPLOY: "on" });
+        expect(refused.code, `code ${code}`).toBe(1);
+        expect(refused.err).toContain("read fallback_origin");
+        expect(refused.err).toContain(String(code));
+        expect(refused.writes).toEqual([]);
+      }
     });
 
     it("refuses a different fallback DNS record or different fallback_origin before any write", () => {
