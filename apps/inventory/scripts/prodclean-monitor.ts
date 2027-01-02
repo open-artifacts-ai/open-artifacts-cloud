@@ -1,9 +1,11 @@
 import { pathToFileURL } from "node:url";
+import { CfError } from "@oa/provision";
 import {
   InventoryHealthSchema,
   type ProdcleanReport,
 } from "@oa/provisioning-contract";
 import { SCHEDULER_STALE_MS } from "@oa/provisioning-contract/state";
+import { InfraError } from "../../../tests/redline/src/fetch-timeout.ts";
 import {
   type ProdCleanOpts,
   ProdDirty,
@@ -54,6 +56,8 @@ export interface Deps {
   now: () => number;
   /** The prod release public key (tests sign with their own). */
   pubkey?: string;
+  /** The 429 and mode_lag waits (tests). */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 // Plain fields: node runs this file with type stripping only.
@@ -225,12 +229,203 @@ async function report(
   }
 }
 
-const asFail = (e: unknown): Fail =>
-  e instanceof Fail
-    ? e
-    : e instanceof ProdDirty
-      ? new Fail(e.code, e.message, e.installId)
-      : new Fail("error", e instanceof Error ? e.name : "unknown");
+const INSTALL_ID_RE = /^i[a-z0-9]{11}$/;
+const VERSION_UUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+const INFRA_REASON_MAP: ReadonlyMap<string, string> = new Map([
+  ["timeout", "timeout"],
+  ["ETIMEDOUT", "timeout"],
+  ["UND_ERR_CONNECT_TIMEOUT", "timeout"],
+  ["UND_ERR_HEADERS_TIMEOUT", "timeout"],
+  ["UND_ERR_BODY_TIMEOUT", "timeout"],
+  ["TimeoutError", "timeout"],
+  ["aborted", "aborted"],
+  ["AbortError", "aborted"],
+  ["ECONNRESET", "reset"],
+  ["reset", "reset"],
+  ["ECONNREFUSED", "refused"],
+  ["refused", "refused"],
+  ["ENOTFOUND", "dns"],
+  ["EAI_AGAIN", "dns"],
+  ["dns", "dns"],
+  ["EPIPE", "closed"],
+  ["UND_ERR_CLOSED", "closed"],
+  ["closed", "closed"],
+  ["UND_ERR_SOCKET", "network"],
+  ["UND_ERR_CONNECT", "network"],
+  ["EHOSTUNREACH", "network"],
+  ["ENETUNREACH", "network"],
+  ["TypeError", "network"],
+  ["network", "network"],
+  ["tls", "tls"],
+]);
+
+const INFRA_429_RETRIES_RE =
+  /^prodClean Cloudflare API answered 429 \(rate limited\) after (\d{1,2}) retr(?:y|ies)$/;
+const INFRA_429_TIMEOUT_RE =
+  /^prodClean Cloudflare API answered 429 \(rate limited\) and the read's time ran out while waiting$/;
+const INFRA_NO_RESPONSE_RE =
+  /^prodClean ([A-Za-z0-9_./ -]{1,80}) got no response \(([A-Za-z0-9_]{1,40})\)$/;
+const INFRA_NO_RESPONSE_TWICE_RE =
+  /^prodClean ([A-Za-z0-9_./ -]{1,80}) got no response twice \(([A-Za-z0-9_]{1,40}), then ([A-Za-z0-9_]{1,40})\)$/;
+const INFRA_CF_NO_RESPONSE_RE =
+  /^prodClean Cloudflare (?:GET|HEAD|POST|PUT|DELETE|PATCH) got no response after its tries \(([^()]{1,60})\)$/;
+
+function mapInfraStep(rawStep: string): string | undefined {
+  const step = rawStep.trim();
+  const lower = step.toLowerCase();
+  if (lower === "inventory") return "inventory";
+  if (lower === "healthz" || lower === "/healthz") return "healthz";
+  if (lower === "settings") return "settings";
+  if (lower === "r2") return "r2";
+  if (lower === "cloudflare api") return "Cloudflare API";
+  if (step.endsWith(" /healthz")) {
+    const id = step.slice(0, -" /healthz".length);
+    if (INSTALL_ID_RE.test(id)) return "healthz";
+  }
+  if (step.endsWith(" settings")) {
+    const target = step.slice(0, -" settings".length);
+    if (
+      target === "oa-p-shared-app" ||
+      target === "oa-p-dispatch" ||
+      INSTALL_ID_RE.test(target)
+    )
+      return "settings";
+  }
+  if (
+    step === "oa-p-shared-app deployments" ||
+    step === "oa-p-scheduler deployments"
+  )
+    return "deployments";
+  for (const prefix of [
+    "oa-p-shared-app versions/",
+    "oa-p-scheduler versions/",
+  ]) {
+    if (
+      step.startsWith(prefix) &&
+      VERSION_UUID_RE.test(step.slice(prefix.length))
+    )
+      return "versions";
+  }
+  return undefined;
+}
+
+/**
+ * Maps known `prodClean` `InfraError` shapes onto fixed, allowlisted static
+ * templates for private `prodclean_reports.detail`. Any unrecognized message
+ * falls back to opaque `"InfraError"` so arbitrary fragments can never leak.
+ */
+export function formatInfraDetail(e: InfraError): string {
+  const msg = e.message.replace(/^infra:\s*/i, "");
+  const m429 = INFRA_429_RETRIES_RE.exec(msg);
+  if (m429) {
+    const n = m429[1] as string;
+    return `InfraError: Cloudflare API 429 rate limited after ${n} ${n === "1" ? "retry" : "retries"}`;
+  }
+  if (INFRA_429_TIMEOUT_RE.test(msg)) {
+    return "InfraError: Cloudflare API 429 wait timed out";
+  }
+  const mOnce = INFRA_NO_RESPONSE_RE.exec(msg);
+  if (mOnce) {
+    const step = mapInfraStep(mOnce[1] as string);
+    const why = INFRA_REASON_MAP.get(mOnce[2] as string);
+    if (step && why) return `InfraError: ${step} no response (${why})`;
+    return "InfraError";
+  }
+  const mTwice = INFRA_NO_RESPONSE_TWICE_RE.exec(msg);
+  if (mTwice) {
+    const step = mapInfraStep(mTwice[1] as string);
+    const first = INFRA_REASON_MAP.get(mTwice[2] as string);
+    const second = INFRA_REASON_MAP.get(mTwice[3] as string);
+    if (step && first && second) {
+      return `InfraError: ${step} no response twice (${first}, then ${second})`;
+    }
+    return "InfraError";
+  }
+  const mCf = INFRA_CF_NO_RESPONSE_RE.exec(msg);
+  if (mCf) {
+    const rawWhy = (mCf[1] as string).replace(/^network:\s*/i, "").trim();
+    const why = INFRA_REASON_MAP.get(rawWhy);
+    if (why) return `InfraError: Cloudflare API no response (${why})`;
+    return "InfraError";
+  }
+  return "InfraError";
+}
+
+const CF_TIMEOUT_TOKENS = new Set([
+  "TimeoutError",
+  "AbortError",
+  "ETIMEDOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+const CF_NETWORK_TOKENS = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT",
+  "UND_ERR_CLOSED",
+  "TypeError",
+]);
+
+const CF_TIMEOUT_RE =
+  /\b(?:TimeoutError|AbortError|ETIMEDOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_CONNECT_TIMEOUT)\b|timed?\s*out/i;
+const CF_NETWORK_RE =
+  /\b(?:ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR_SOCKET|UND_ERR_CONNECT|UND_ERR_CLOSED|TypeError)\b|\bfetch failed\b/i;
+
+/**
+ * Formats a `CfError` for private `prodclean_reports.detail`: preserves real
+ * HTTP statuses without raw Cloudflare messages/paths, and classifies status-0
+ * transport failures into fixed allowlisted categories.
+ */
+export function formatCfDetail(e: CfError): string {
+  if (Number.isInteger(e.status) && e.status > 0) {
+    return `CfError: HTTP ${e.status}`;
+  }
+  let isTimeout = false;
+  let isNetwork = false;
+  const checkText = (s: unknown) => {
+    if (typeof s !== "string" || s === "") return;
+    if (CF_TIMEOUT_TOKENS.has(s) || CF_TIMEOUT_RE.test(s)) isTimeout = true;
+    else if (CF_NETWORK_TOKENS.has(s) || CF_NETWORK_RE.test(s))
+      isNetwork = true;
+  };
+  checkText(e.cfMessage);
+  const seen = new Set<unknown>();
+  let cur: unknown = e.cause;
+  for (let depth = 0; cur && typeof cur === "object" && depth < 5; depth++) {
+    if (seen.has(cur)) break;
+    seen.add(cur);
+    const rec = cur as {
+      name?: unknown;
+      code?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    checkText(rec.name);
+    checkText(rec.code);
+    checkText(rec.message);
+    cur = rec.cause;
+  }
+  if (isTimeout) return "CfError: timeout";
+  if (isNetwork) return "CfError: network error";
+  return "CfError: transport error";
+}
+
+export function asFail(e: unknown): Fail {
+  if (e instanceof Fail) return e;
+  if (e instanceof ProdDirty) return new Fail(e.code, e.message, e.installId);
+  if (e instanceof InfraError) return new Fail("error", formatInfraDetail(e));
+  if (e instanceof CfError) return new Fail("error", formatCfDetail(e));
+  return new Fail("error", e instanceof Error ? e.name : "unknown");
+}
 
 /** Runs every check and reports; returns the exit code after the one line. */
 export async function run(
@@ -269,7 +464,10 @@ export async function run(
   const opts: ProdCleanOpts = {
     fetch: d.fetch,
     inventoryBearer: jwt,
+    releaseCheck: "sampled",
+    now: d.now,
     ...(d.pubkey ? { pubkey: d.pubkey } : {}),
+    ...(d.sleep ? { sleep: d.sleep } : {}),
   };
   const probe = p;
   let noEnd = false;

@@ -29,8 +29,11 @@ import {
   PROD_CLEAN_CODES,
   PROD_CLEAN_CONCURRENCY,
   PROD_CLEAN_GUARD_TIMEOUT_MS,
+  PROD_CLEAN_RECENT_RELEASES,
+  PROD_CLEAN_SAMPLE_SHARDS,
   ProdDirty,
   prodClean,
+  releaseSampleShard,
   retryAfterMs,
 } from "../src/prod.ts";
 import {
@@ -2855,5 +2858,318 @@ describe("guard > prod is clean timeout & OIDC refresh across >5m release scans 
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("prodClean releaseCheck: sampled (cloud #1204)", () => {
+  const hourMs = (utcHour: number) => Date.UTC(2027, 0, 2, utcHour, 17, 0, 0);
+
+  const sampledWorld = (count: number) => {
+    const w = cleanWorld();
+    w.objects?.set("releases/floor.json", signedFloor());
+    for (let i = 0; i < count; i++) publish(w, { version: `1.0.${i}` });
+    return w;
+  };
+
+  const checkSampled = async (w: World, utcHour = 0) => {
+    const { fetch } = await serve(w);
+    return prodClean(probe(), {
+      fetch,
+      pubkey: PUB,
+      inventoryBearer: JWT,
+      releaseCheck: "sampled",
+      now: () => hourMs(utcHour),
+    });
+  };
+
+  /** Versions whose modules/index.js was downloaded via R2 object GET. */
+  const moduleVersionsRead = (w: World): string[] => {
+    const out: string[] = [];
+    for (const p of w.seen ?? []) {
+      const m = /\/objects\/(.+)$/.exec(p);
+      if (!m) continue;
+      const key = decodeURIComponent(m[1] as string);
+      const vm = /^releases\/([^/]+)\/release\/modules\/index\.js$/.exec(key);
+      if (vm?.[1]) out.push(vm[1]);
+    }
+    return out;
+  };
+
+  const dedicatedBindingsFor = (): Record<string, unknown>[] => [
+    { name: "DB", type: "d1" },
+    { name: "INSTALL_ID", type: "plain_text", text: ID },
+    {
+      name: "APP_HOST",
+      type: "plain_text",
+      text: "acme.open-artifacts.app",
+    },
+    {
+      name: "CONTENT_HOST",
+      type: "plain_text",
+      text: "acme.open-artifacts.page",
+    },
+    ...(parseTemplate(TEMPLATE.toString()).durable_objects?.bindings ?? []).map(
+      (b: object) => ({ ...b, type: "durable_object_namespace" }),
+    ),
+  ];
+
+  it("exports expected sampling constants (5 recent, 24 hourly shards) and stable per-version shards", () => {
+    expect(PROD_CLEAN_RECENT_RELEASES).toBe(5);
+    expect(PROD_CLEAN_SAMPLE_SHARDS).toBe(24);
+    for (let i = 0; i < 40; i++) {
+      const v = `1.0.${i}`;
+      const shard = releaseSampleShard(v);
+      expect(Number.isInteger(shard)).toBe(true);
+      expect(shard).toBeGreaterThanOrEqual(0);
+      expect(shard).toBeLessThan(PROD_CLEAN_SAMPLE_SHARDS);
+      expect(releaseSampleShard(v)).toBe(shard);
+    }
+  });
+
+  it("empty bucket passes with 0 releases; missing bucket fails bucket_missing", async () => {
+    const empty = cleanWorld();
+    empty.installs = [];
+    expect(await checkSampled(empty)).toEqual({
+      level: "pass",
+      releases: 0,
+      installs: 0,
+    });
+
+    const missing = cleanWorld();
+    missing.objects = null;
+    expect(await failCode(checkSampled(missing))).toBe("bucket_missing");
+  });
+
+  it("always verifies releases/floor.json when bucket is non-empty", async () => {
+    const noFloor = cleanWorld();
+    publish(noFloor, { version: "1.0.0" });
+    expect(await failCode(checkSampled(noFloor))).toBe("release_dirty");
+
+    const badFloor = sampledWorld(3);
+    badFloor.objects?.set(
+      "releases/floor.json",
+      signedFloor({ key: generateKeyPairSync("ed25519").privateKey }),
+    );
+    expect(await failCode(checkSampled(badFloor))).toBe("release_dirty");
+  });
+
+  it("enforces all bucket-wide invariants even on older versions outside the hour slice", async () => {
+    // 1. Unexpected key anywhere in releases/
+    const wKey = sampledWorld(30);
+    wKey.objects?.set("releases/stray.txt", new Uint8Array([1]));
+    expect(await failCode(checkSampled(wKey, 0))).toBe("release_dirty");
+
+    // 2. Non-release (redline) variant on an older version outside hour 0 slice (1.0.10)
+    const wVar = sampledWorld(30);
+    publish(wVar, { version: "1.0.10", variant: "redline" });
+    await expect(checkSampled(wVar, 0)).rejects.toThrow(
+      /variant redline in prod/,
+    );
+
+    // 3. Too many staged versions (> MAX_STAGED = 5)
+    const wManyStaged = sampledWorld(10);
+    for (let i = 1; i <= 6; i++) {
+      publish(wManyStaged, { version: `2.0.${i}` });
+      wManyStaged.objects?.delete(`releases/2.0.${i}/release/record.sig.json`);
+    }
+    expect(await failCode(checkSampled(wManyStaged, 0))).toBe("release_dirty");
+
+    // 4. Staged (record-less) version older than a recorded version
+    const wOldStaged = sampledWorld(30);
+    wOldStaged.objects?.delete("releases/1.0.10/release/record.sig.json");
+    expect(await failCode(checkSampled(wOldStaged, 0))).toBe("release_dirty");
+
+    // 5. Dirty staged version (newer than all recorded) is still scanned via checkStaged
+    const wDirtyStaged = sampledWorld(10);
+    publish(wDirtyStaged, {
+      version: "2.0.0",
+      js: `const q = "${HOOK_SQL_MARKERS[0]}";`,
+    });
+    wDirtyStaged.objects?.delete("releases/2.0.0/release/record.sig.json");
+    expect(await failCode(checkSampled(wDirtyStaged, 0))).toBe("release_dirty");
+  });
+
+  it("always verifies the newest 5 releases every hour and covers 100% of 35 historical releases across 24 UTC hours with bounded R2 GETs", async () => {
+    const TOTAL = 35;
+    const newestFive = ["1.0.34", "1.0.33", "1.0.32", "1.0.31", "1.0.30"];
+    const olderList = Array.from({ length: TOTAL - 5 }, (_, i) => `1.0.${i}`);
+    const olderExpected = new Set(olderList);
+    const olderVerifiedAcrossDay = new Set<string>();
+    const olderCounts = new Map<string, number>();
+
+    for (let hour = 0; hour < PROD_CLEAN_SAMPLE_SHARDS; hour++) {
+      const w = sampledWorld(TOTAL);
+      const r = await checkSampled(w, hour);
+      const checked = moduleVersionsRead(w);
+
+      // Floor was verified on every hourly run.
+      expect(
+        (w.seen ?? []).some((p) => p.endsWith("/releases%2Ffloor.json")),
+      ).toBe(true);
+      // Newest 5 are ALWAYS full-verified every hour.
+      for (const v of newestFive) {
+        expect(checked, `hour ${hour} missing recent ${v}`).toContain(v);
+      }
+      // Older slice matches stable per-version shard and stays tightly bounded.
+      const expectedOlderThisHour = olderList
+        .filter((v) => releaseSampleShard(v) === hour)
+        .sort();
+      const olderThisHour = checked
+        .filter((v) => !newestFive.includes(v))
+        .sort();
+      expect(olderThisHour).toEqual(expectedOlderThisHour);
+      expect(checked.length).toBeLessThan(TOTAL);
+      expect(r).toEqual({
+        level: "pass",
+        releases: checked.length,
+        installs: 1,
+      });
+
+      for (const v of olderThisHour) {
+        olderVerifiedAcrossDay.add(v);
+        olderCounts.set(v, (olderCounts.get(v) ?? 0) + 1);
+      }
+    }
+
+    // 100% of all older historical releases verified exactly once in 24 hours.
+    expect(olderVerifiedAcrossDay).toEqual(olderExpected);
+    for (const v of olderExpected) {
+      expect(olderCounts.get(v), `version ${v} count`).toBe(1);
+    }
+  });
+
+  it("publishing a new release mid-day never breaks 24-hour coverage of any version", async () => {
+    const verifiedAcrossDay = new Set<string>();
+    for (let hour = 0; hour < PROD_CLEAN_SAMPLE_SHARDS; hour++) {
+      const w = sampledWorld(hour < 12 ? 35 : 36);
+      const r = await checkSampled(w, hour);
+      expect(r.level).toBe("pass");
+      for (const v of moduleVersionsRead(w)) {
+        verifiedAcrossDay.add(v);
+      }
+    }
+    const all36 = new Set(Array.from({ length: 36 }, (_, i) => `1.0.${i}`));
+    expect(verifiedAcrossDay).toEqual(all36);
+  });
+
+  it("full-verifies any live prod install's older version even outside newest 5 and outside the current hour slice", async () => {
+    // 35 versions (1.0.0..1.0.34). Newest 5 = 1.0.34..1.0.30.
+    // Pick an hour guaranteed NOT equal to releaseSampleShard(OLD_LIVE).
+    const OLD_LIVE = "1.0.15";
+    const TEST_HOUR =
+      (releaseSampleShard(OLD_LIVE) + 1) % PROD_CLEAN_SAMPLE_SHARDS;
+    const olderInTestHour = Array.from(
+      { length: 30 },
+      (_, i) => `1.0.${i}`,
+    ).filter((v) => releaseSampleShard(v) === TEST_HOUR);
+    const BASE_COUNT = PROD_CLEAN_RECENT_RELEASES + olderInTestHour.length;
+
+    // Case 1: Dedicated live install running 1.0.15 -> clean passes & verifies 1.0.15 modules.
+    const wDed = sampledWorld(35);
+    wDed.topologyVersion = 1;
+    wDed.installs = [
+      {
+        id: ID,
+        appHost: "acme.open-artifacts.app",
+        contentHost: "acme.open-artifacts.page",
+        state: "active",
+        testHooks: false,
+        mode: "serving",
+        topology: "dedicated",
+        version: OLD_LIVE,
+      },
+    ];
+    wDed.dedicatedBindings = dedicatedBindingsFor();
+    wDed.healthz = { ok: true, installId: ID, version: OLD_LIVE };
+    const rDed = await checkSampled(wDed, TEST_HOUR);
+    const checkedDed = moduleVersionsRead(wDed);
+    expect(checkedDed).toContain(OLD_LIVE);
+    expect(rDed).toEqual({
+      level: "pass",
+      releases: BASE_COUNT + 1,
+      installs: 1,
+    });
+
+    // Case 2: Tampered/hook-SQL release on 1.0.15 is caught immediately on TEST_HOUR!
+    const wDedDirty = sampledWorld(35);
+    publish(wDedDirty, {
+      version: OLD_LIVE,
+      js: `const q = "${HOOK_SQL_MARKERS[0]}";`,
+    });
+    wDedDirty.topologyVersion = 1;
+    wDedDirty.installs = wDed.installs;
+    wDedDirty.dedicatedBindings = dedicatedBindingsFor();
+    wDedDirty.healthz = { ok: true, installId: ID, version: OLD_LIVE };
+    expect(await failCode(checkSampled(wDedDirty, TEST_HOUR))).toBe(
+      "release_dirty",
+    );
+
+    // Case 3: Shared live install (oa-p-shared-app tagged v1.0.15) -> verifies 1.0.15 modules.
+    const wShared = sampledWorld(35);
+    wShared.topologyVersion = 1;
+    wShared.installs = [
+      {
+        id: ID,
+        appHost: "acme.open-artifacts.app",
+        contentHost: "acme.open-artifacts.page",
+        state: "active",
+        testHooks: false,
+        mode: "serving",
+        topology: "shared",
+      },
+    ];
+    wShared.sharedApp = { secretNames: [], bindings: [] };
+    wShared.appTag = `v${OLD_LIVE}`;
+    wShared.platformTag = `v${OLD_LIVE}`;
+    wShared.healthz = { ok: true, installId: ID, version: OLD_LIVE };
+    const rShared = await checkSampled(wShared, TEST_HOUR);
+    expect(moduleVersionsRead(wShared)).toContain(OLD_LIVE);
+    expect(rShared).toEqual({
+      level: "pass",
+      releases: BASE_COUNT + 1,
+      installs: 1,
+    });
+
+    // Case 4: Legacy install reporting version on /healthz -> verifies 1.0.15 modules.
+    const wLegacy = sampledWorld(35);
+    wLegacy.healthz = { ok: true, installId: ID, version: OLD_LIVE };
+    const rLegacy = await checkSampled(wLegacy, TEST_HOUR);
+    expect(moduleVersionsRead(wLegacy)).toContain(OLD_LIVE);
+    expect(rLegacy).toEqual({
+      level: "pass",
+      releases: BASE_COUNT + 1,
+      installs: 1,
+    });
+
+    // Case 5: Live install running a version ALREADY in newest 5 is not double-checked.
+    const wRecent = sampledWorld(35);
+    wRecent.healthz = { ok: true, installId: ID, version: "1.0.34" };
+    const rRecent = await checkSampled(wRecent, TEST_HOUR);
+    expect(
+      moduleVersionsRead(wRecent).filter((v) => v === "1.0.34"),
+    ).toHaveLength(1);
+    expect(rRecent).toEqual({
+      level: "pass",
+      releases: BASE_COUNT,
+      installs: 1,
+    });
+  });
+
+  it("default releaseCheck (undefined / 'all') still full-verifies every release unchanged", async () => {
+    const w1 = sampledWorld(12);
+    const r1 = await check(w1);
+    expect(r1).toEqual({ level: "pass", releases: 12, installs: 1 });
+    expect(moduleVersionsRead(w1)).toHaveLength(12);
+
+    const w2 = sampledWorld(12);
+    const { fetch } = await serve(w2);
+    const r2 = await prodClean(probe(), {
+      fetch,
+      pubkey: PUB,
+      inventoryBearer: JWT,
+      releaseCheck: "all",
+    });
+    expect(r2).toEqual({ level: "pass", releases: 12, installs: 1 });
+    expect(moduleVersionsRead(w2)).toHaveLength(12);
   });
 });
