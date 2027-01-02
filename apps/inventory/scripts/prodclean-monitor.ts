@@ -1,9 +1,11 @@
 import { pathToFileURL } from "node:url";
+import { CfError } from "@oa/provision";
 import {
   InventoryHealthSchema,
   type ProdcleanReport,
 } from "@oa/provisioning-contract";
 import { SCHEDULER_STALE_MS } from "@oa/provisioning-contract/state";
+import { InfraError } from "../../../tests/redline/src/fetch-timeout.ts";
 import {
   type ProdCleanOpts,
   ProdDirty,
@@ -54,6 +56,8 @@ export interface Deps {
   now: () => number;
   /** The prod release public key (tests sign with their own). */
   pubkey?: string;
+  /** The 429 and mode_lag waits (tests). */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 // Plain fields: node runs this file with type stripping only.
@@ -225,12 +229,53 @@ async function report(
   }
 }
 
-const asFail = (e: unknown): Fail =>
-  e instanceof Fail
-    ? e
-    : e instanceof ProdDirty
-      ? new Fail(e.code, e.message, e.installId)
-      : new Fail("error", e instanceof Error ? e.name : "unknown");
+function stripControlChars(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    out += c < 0x20 || c === 0x7f ? " " : s[i];
+  }
+  return out;
+}
+
+/**
+ * Sanitizes an error detail before storing in private `prodclean_reports.detail`:
+ * collapses control chars/newlines and strips URLs, query strings, emails,
+ * JWTs, bearer/secret tokens, and 32-hex Cloudflare account IDs.
+ */
+export function redactDetail(raw: string): string {
+  return stripControlChars(raw)
+    .replace(/https?:\/\/\S+/gi, "[url]")
+    .replace(/\?[A-Za-z0-9_%&=.,;:+/-]+/g, "?[redacted]")
+    .replace(/\bbearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(
+      /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g,
+      "[token]",
+    )
+    .replace(
+      /\b(?:token|secret|password|authorization|cookie|api[-_]?key)\s*[:=]\s*\S+/gi,
+      "[redacted]",
+    )
+    .replace(/[^\s@<>"'(),;:]+@[^\s@<>"'(),;:]+\.[^\s@<>"'(),;:]+/g, "[email]")
+    .replace(/\b[0-9a-f]{32,}\b/gi, "[id]")
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, "[token]")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function asFail(e: unknown): Fail {
+  if (e instanceof Fail) return e;
+  if (e instanceof ProdDirty) return new Fail(e.code, e.message, e.installId);
+  if (e instanceof InfraError) {
+    const msg = redactDetail(e.message.replace(/^infra:\s*/i, ""));
+    return new Fail("error", msg ? `InfraError: ${msg}` : "InfraError");
+  }
+  if (e instanceof CfError) {
+    const status = Number.isFinite(e.status) ? e.status : 0;
+    return new Fail("error", `CfError: HTTP ${status}`);
+  }
+  return new Fail("error", e instanceof Error ? e.name : "unknown");
+}
 
 /** Runs every check and reports; returns the exit code after the one line. */
 export async function run(
@@ -269,7 +314,10 @@ export async function run(
   const opts: ProdCleanOpts = {
     fetch: d.fetch,
     inventoryBearer: jwt,
+    releaseCheck: "sampled",
+    now: d.now,
     ...(d.pubkey ? { pubkey: d.pubkey } : {}),
+    ...(d.sleep ? { sleep: d.sleep } : {}),
   };
   const probe = p;
   let noEnd = false;

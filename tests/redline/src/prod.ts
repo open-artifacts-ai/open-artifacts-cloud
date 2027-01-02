@@ -91,6 +91,18 @@ const MAX_KEYS = 200_000;
 export const PROD_CLEAN_CONCURRENCY = 4;
 
 /**
+ * Newest recorded releases always full-verified by `releaseCheck: "sampled"`.
+ */
+export const PROD_CLEAN_RECENT_RELEASES = 5;
+
+/**
+ * Number of hourly UTC shards (0..23) across which older recorded releases
+ * rotate under `releaseCheck: "sampled"`, guaranteeing 100% cryptographic
+ * verification of every historical release every 24 hours.
+ */
+export const PROD_CLEAN_SAMPLE_SHARDS = 24;
+
+/**
  * Per-case vitest timeout for the full `guard > prod is clean` case in
  * `live/guard.test.ts` (Refs #990). Full historical release scans in
  * `oa-p-releases` at `PROD_CLEAN_CONCURRENCY = 4` took 8m 02s in
@@ -376,12 +388,19 @@ export interface ProdCleanOpts {
   /** All 429 waits of the scan together (tests; default CF_429_WAIT_BUDGET_MS). */
   waitBudgetMs?: number;
   /**
-   * Release-bucket check scope: `"all"` (default, used by hourly
-   * prodclean-monitor and nightly guard) lists and verifies every historical
-   * prod release; `"floor"` (per-release staging smoke, cloud #641) verifies
-   * only the signed prod `releases/floor.json` in O(1) with no bucket listing.
+   * Release-bucket check scope:
+   * - `"all"` (default, used by nightly guard) lists and verifies every
+   *   historical prod release;
+   * - `"sampled"` (used by hourly prodclean-monitor, cloud #1204) verifies
+   *   the signed floor, enforces all bucket-wide key/variant/staged invariants,
+   *   and cryptographically verifies the newest `PROD_CLEAN_RECENT_RELEASES`
+   *   recorded versions + an hourly rotating `1 / PROD_CLEAN_SAMPLE_SHARDS`
+   *   slice of older versions (100% coverage every 24 hours) + any recorded
+   *   version currently running on a live prod install;
+   * - `"floor"` (per-release staging smoke, cloud #641) verifies only the
+   *   signed prod `releases/floor.json` in O(1) with no bucket listing.
    */
-  releaseCheck?: "all" | "floor";
+  releaseCheck?: "all" | "sampled" | "floor";
 }
 
 async function checkFloor(
@@ -535,6 +554,13 @@ function versionCmp(a: string, b: string): number {
     if (d !== 0) return d;
   }
   return 0;
+}
+
+/** Deterministic newest-first ordering by versionCmp, tie-breaking lexicographically. */
+function sortVersionsNewestFirst(versions: readonly string[]): string[] {
+  return [...versions].sort(
+    (a, b) => versionCmp(b, a) || (a < b ? -1 : a > b ? 1 : 0),
+  );
 }
 
 /** True when the staged version's files could not all be read yet (an upload may still be in flight). */
@@ -948,16 +974,25 @@ async function scan(
     );
 
   // 1. Releases: full scan (`"all"`, default) checks every historical prod
-  // release; `"floor"` (per-release staging smoke, cloud #641) checks only the
-  // signed prod floor in O(1) without listing the bucket.
+  // release; `"sampled"` (hourly prodclean-monitor, cloud #1204) checks the
+  // signed floor, all bucket-wide key/variant/staged invariants, the newest
+  // PROD_CLEAN_RECENT_RELEASES versions, an hourly 1/24 rotating slice of
+  // older versions, and any recorded version currently serving live prod
+  // installs; `"floor"` (per-release staging smoke, cloud #641) checks only
+  // the signed prod floor in O(1) without listing the bucket.
   const r2 = cfClient({ accountId: p.accountId, token: s.r2Token, fetch: f });
   const bucket = platformNames("prod").releases;
   let releaseCount = 0;
   let staged: string[] = [];
+  const recordedSet = new Set<string>();
+  const checkedReleases = new Set<string>();
   if (o.releaseCheck === "floor") {
     await checkFloor(r2, bucket, pubkey);
   } else {
     const keys = await listKeys(r2, bucket);
+    if (o.releaseCheck === "sampled" && keys.length > 0) {
+      await checkFloor(r2, bucket, pubkey);
+    }
     const releases = releasesOf(keys);
     for (const [version, variants] of releases)
       for (const v of variants)
@@ -1015,13 +1050,33 @@ async function scan(
           .sort()
           .join(", ")}`,
       );
-    await forEachLimit(
-      [...releases.keys()].filter((v) => !staged.includes(v)),
-      PROD_CLEAN_CONCURRENCY,
-      (version) => checkRelease(r2, version, pubkey),
-      isDirty,
-    );
-    releaseCount = releases.size - staged.length;
+    if (o.releaseCheck === "sampled") {
+      for (const v of recordedVs) recordedSet.add(v);
+      const sorted = sortVersionsNewestFirst(recordedVs);
+      const recent = sorted.slice(0, PROD_CLEAN_RECENT_RELEASES);
+      const older = sorted.slice(PROD_CLEAN_RECENT_RELEASES);
+      const utcHour = new Date((o.now ?? Date.now)()).getUTCHours();
+      const sampledOlder = older.filter(
+        (_, idx) => idx % PROD_CLEAN_SAMPLE_SHARDS === utcHour,
+      );
+      const toVerify = [...recent, ...sampledOlder];
+      for (const v of toVerify) checkedReleases.add(v);
+      await forEachLimit(
+        toVerify,
+        PROD_CLEAN_CONCURRENCY,
+        (version) => checkRelease(r2, version, pubkey),
+        isDirty,
+      );
+      releaseCount = checkedReleases.size;
+    } else {
+      await forEachLimit(
+        recordedVs,
+        PROD_CLEAN_CONCURRENCY,
+        (version) => checkRelease(r2, version, pubkey),
+        isDirty,
+      );
+      releaseCount = releases.size - staged.length;
+    }
   }
 
   // 2. Installs: no hooks reachable, no hook secret or var. The bearer is
@@ -1154,6 +1209,7 @@ async function scan(
     })();
     return sharedAppChecked;
   };
+  const liveVersions = new Set<string>();
   const checkInstall = async (r: (typeof rows)[number]): Promise<void> => {
     const id = r.id;
     if (!isInstallId(id))
@@ -1164,6 +1220,7 @@ async function scan(
     const dirty = (msg: string) =>
       new ProdDirty("install_dirty", `prodClean ${id}: ${msg}`, id);
     if (r.testHooks !== false) throw dirty("inventory testHooks is not false");
+    if (isReleaseVersion(r.version)) liveVersions.add(r.version);
     const serving = r.mode === "serving" && r.appHost !== null;
     let expected: string | undefined;
     if (r.topology === "shared" && r.appHost !== null) {
@@ -1220,6 +1277,9 @@ async function scan(
         }
       }
     }
+    if (expected !== undefined && isReleaseVersion(expected)) {
+      liveVersions.add(expected);
+    }
     if (!serving) return;
     const h = await get(
       `https://${r.appHost}/healthz`,
@@ -1237,8 +1297,27 @@ async function scan(
     if (h.ok !== true) throw dirty("/healthz is not healthy");
     if (expected !== undefined && h.version !== expected)
       throw dirty("/healthz version differs");
+    if (isReleaseVersion(h.version)) liveVersions.add(h.version);
   };
   await forEachLimit(rows, PROD_CLEAN_CONCURRENCY, checkInstall, isDirty);
+
+  if (o.releaseCheck === "sampled") {
+    const extraLive = sortVersionsNewestFirst(
+      [...liveVersions].filter(
+        (v) => recordedSet.has(v) && !checkedReleases.has(v),
+      ),
+    );
+    if (extraLive.length) {
+      await forEachLimit(
+        extraLive,
+        PROD_CLEAN_CONCURRENCY,
+        (version) => checkRelease(r2, version, pubkey),
+        isDirty,
+      );
+      for (const v of extraLive) checkedReleases.add(v);
+      releaseCount = checkedReleases.size;
+    }
+  }
 
   return {
     level: "pass",
