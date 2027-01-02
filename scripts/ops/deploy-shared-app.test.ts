@@ -65,6 +65,11 @@ const recallSettings = (...agents: unknown[]) =>
           service: "oa-s-provisioner",
           entrypoint: "WorkspaceWakeConfig",
         },
+        {
+          name: "BROKER",
+          type: "service",
+          service: "oa-s-auth-broker",
+        },
         { name: "WORKSPACE_DB", class_name: "WorkspaceDbDO" },
         ...agents,
         { name: "AI", type: "ai" },
@@ -199,6 +204,10 @@ describe("shared App release", () => {
         binding: "TENANT_CONFIG",
         service: "oa-s-provisioner",
         entrypoint: "WorkspaceWakeConfig",
+      },
+      {
+        binding: "BROKER",
+        service: "oa-s-auth-broker",
       },
     ]);
     for (const target of [s, c.env.prod]) {
@@ -523,6 +532,163 @@ describe("shared App release", () => {
       }).code,
     ).toBe(0);
   });
+  it("validates BROKER config, tolerates pre-rollout omission on --probe, and requires exact BROKER on post-deploy read-back", () => {
+    const rawCfg = JSON.parse(readFileSync(join(root, config), "utf8"));
+    const prod = {
+      DEPLOY_ENVIRONMENT: "hosted-prod-deploy",
+      FX: toProdSettings(stagingRecallSettings),
+    };
+    // Local wrangler.jsonc validation for both staging and prod.
+    for (const [stage, envOver, wrongService] of [
+      ["staging", {}, "oa-p-auth-broker"],
+      ["prod", prod, "oa-s-auth-broker"],
+    ] as const) {
+      for (const mutate of [
+        (c: typeof rawCfg) => {
+          c.env[stage].services = c.env[stage].services.filter(
+            (s: { binding: string }) => s.binding !== "BROKER",
+          );
+        },
+        (c: typeof rawCfg) => {
+          delete c.env[stage].services;
+        },
+        (c: typeof rawCfg) => {
+          c.env[stage].services.find(
+            (s: { binding: string }) => s.binding === "BROKER",
+          ).service = wrongService;
+        },
+        (c: typeof rawCfg) => {
+          c.env[stage].services.find(
+            (s: { binding: string }) => s.binding === "BROKER",
+          ).entrypoint = "BrokerGate";
+        },
+        (c: typeof rawCfg) => {
+          c.env[stage].services.find(
+            (s: { binding: string }) => s.binding === "BROKER",
+          ).entrypoint = "";
+        },
+        (c: typeof rawCfg) => {
+          c.env[stage].services.find(
+            (s: { binding: string }) => s.binding === "BROKER",
+          ).environment = "production";
+        },
+        (c: typeof rawCfg) => {
+          c.env[stage].services.push({
+            binding: "BROKER",
+            service:
+              stage === "staging" ? "oa-s-auth-broker" : "oa-p-auth-broker",
+          });
+        },
+        (c: typeof rawCfg) => {
+          c.services = [
+            {
+              binding: "BROKER",
+              service:
+                stage === "staging" ? "oa-s-auth-broker" : "oa-p-auth-broker",
+            },
+          ];
+        },
+      ]) {
+        const drifted = structuredClone(rawCfg);
+        mutate(drifted);
+        const r = run("--dry-run", envOver, stage, {
+          configContent: JSON.stringify(drifted),
+        });
+        expect(r.code).toBe(2);
+        expect(r.err).toContain("Invalid BROKER binding");
+        expect(r.log).toEqual([]);
+      }
+    }
+
+    // Rollout-safe live read-back (pre allows absent or exact; post requires exact).
+    const parsedStaging = JSON.parse(stagingRecallSettings);
+    const editStaging = (
+      fn: (b: Record<string, unknown>[]) => Record<string, unknown>[],
+    ) =>
+      JSON.stringify({
+        ...parsedStaging,
+        result: {
+          bindings: fn(structuredClone(parsedStaging.result.bindings)),
+        },
+      });
+    const withoutBroker = editStaging((bs) =>
+      bs.filter((b) => b.name !== "BROKER"),
+    );
+    const withDefaultEnvBroker = editStaging((bs) =>
+      bs.map((b) =>
+        b.name === "BROKER" ? { ...b, environment: "production" } : b,
+      ),
+    );
+    expect(run("--probe", { FX: withoutBroker }).code).toBe(0);
+    expect(run("--probe", { FX: stagingRecallSettings }).code).toBe(0);
+    expect(run("--probe", { FX: withDefaultEnvBroker }).code).toBe(0);
+    expect(run("--release", { FX: withoutBroker }).code).toBe(1);
+    expect(run("--bootstrap", { FX: withoutBroker }).code).toBe(1);
+    expect(run("--release", { FX: withDefaultEnvBroker }).code).toBe(0);
+    expect(run("--bootstrap", { FX: withDefaultEnvBroker }).code).toBe(0);
+
+    // Prod rollout-safe pre without BROKER and post requiring oa-p-auth-broker.
+    const prodWithoutBroker = toProdSettings(withoutBroker);
+    const prodWithDefaultEnvBroker = toProdSettings(withDefaultEnvBroker);
+    expect(
+      run("--probe", { ...prod, FX: prodWithoutBroker }, "prod").code,
+    ).toBe(0);
+    expect(
+      run("--release", { ...prod, FX: prodWithoutBroker }, "prod").code,
+    ).toBe(1);
+    expect(
+      run("--bootstrap", { ...prod, FX: prodWithoutBroker }, "prod").code,
+    ).toBe(1);
+    expect(
+      run("--release", { ...prod, FX: prodWithDefaultEnvBroker }, "prod").code,
+    ).toBe(0);
+
+    // Invalid live BROKER bindings fail closed on staging and prod.
+    for (const bad of [
+      editStaging((bs) =>
+        bs.map((b) =>
+          b.name === "BROKER" ? { ...b, service: "oa-p-auth-broker" } : b,
+        ),
+      ),
+      editStaging((bs) =>
+        bs.map((b) =>
+          b.name === "BROKER" ? { ...b, entrypoint: "BrokerGate" } : b,
+        ),
+      ),
+      editStaging((bs) =>
+        bs.map((b) => (b.name === "BROKER" ? { ...b, entrypoint: "" } : b)),
+      ),
+      editStaging((bs) =>
+        bs.map((b) => (b.name === "BROKER" ? { ...b, type: "plain_text" } : b)),
+      ),
+      editStaging((bs) =>
+        bs.map((b) =>
+          b.name === "BROKER" ? { ...b, environment: "staging" } : b,
+        ),
+      ),
+      editStaging((bs) => [
+        ...bs,
+        { name: "BROKER", type: "service", service: "oa-s-auth-broker" },
+      ]),
+    ]) {
+      expect(run("--probe", { FX: bad }).code).toBe(1);
+      expect(run("--release", { FX: bad }).code).toBe(1);
+      expect(run("--bootstrap", { FX: bad }).code).toBe(1);
+    }
+    const prodWrongService = toProdSettings(stagingRecallSettings).replace(
+      "oa-p-auth-broker",
+      "oa-s-auth-broker",
+    );
+    expect(run("--probe", { ...prod, FX: prodWrongService }, "prod").code).toBe(
+      1,
+    );
+    expect(
+      run("--release", { ...prod, FX: prodWrongService }, "prod").code,
+    ).toBe(1);
+    expect(
+      run("--bootstrap", { ...prod, FX: prodWrongService }, "prod").code,
+    ).toBe(1);
+  });
   it("rejects unexpected recall bindings when unconfigured and verifies live index schema (P1-5)", () => {
     const rawCfg = JSON.parse(readFileSync(join(root, config), "utf8"));
     const unconfiguredProd = structuredClone(rawCfg);
@@ -649,6 +815,11 @@ describe("isolated staging release readback", () => {
       name: "TENANT_CONFIG",
       service: "oa-s-provisioner",
       entrypoint: "RedlineWakeConfig",
+    },
+    {
+      type: "service",
+      name: "BROKER",
+      service: "oa-s-auth-broker",
     },
     { type: "r2_bucket", name: "FILES", bucket_name: "oa-s-redline-files" },
     { type: "ai", name: "AI" },
@@ -846,6 +1017,68 @@ describe("isolated staging release readback", () => {
       },
       (c: typeof rawRedlineCfg) => {
         c.vars = { AI_GATEWAY_ID: "oa-staging" };
+      },
+    ]) {
+      const drifted = structuredClone(rawRedlineCfg);
+      mutate(drifted);
+      const serialized = JSON.stringify(drifted);
+      expect(read("--before", {}, bindings, serialized).code).toBe(1);
+      expect(read("--after", {}, bindings, serialized).code).toBe(1);
+    }
+  });
+  it("allows pre-rollout omission of BROKER on --before and requires exact oa-s-auth-broker on --after", () => {
+    const withoutBroker = bindings.filter((b) => b.name !== "BROKER");
+    const withoutGatewayOrBroker = withoutBroker.filter(
+      (b) => b.name !== "AI_GATEWAY_ID",
+    );
+    const withDefaultEnv = change("BROKER", { environment: "production" });
+    expect(read("--before", {}, withoutBroker).code).toBe(0);
+    expect(read("--before", {}, withoutGatewayOrBroker).code).toBe(0);
+    expect(read("--before", {}, bindings).code).toBe(0);
+    expect(read("--before", {}, withDefaultEnv).code).toBe(0);
+    expect(read("--after", {}, withoutBroker).code).toBe(1);
+    expect(read("--after", {}, withoutGatewayOrBroker).code).toBe(1);
+    expect(read("--after", {}, bindings).code).toBe(0);
+    expect(read("--after", {}, withDefaultEnv).code).toBe(0);
+    for (const bad of [
+      change("BROKER", { service: "oa-p-auth-broker" }),
+      change("BROKER", { entrypoint: "BrokerGate" }),
+      change("BROKER", { entrypoint: "" }),
+      change("BROKER", { type: "plain_text" }),
+      change("BROKER", { environment: "other" }),
+      bindings.filter((b) => b.name !== "TENANT_CONFIG"),
+      [
+        ...bindings,
+        { type: "service", name: "SHARED_APP", service: "oa-s-shared-app" },
+      ],
+    ]) {
+      expect(read("--before", {}, bad).code).toBe(1);
+      expect(read("--after", {}, bad).code).toBe(1);
+    }
+    const rawRedlineCfg = JSON.parse(readFileSync(join(root, config), "utf8"));
+    for (const mutate of [
+      (c: typeof rawRedlineCfg) => {
+        c.env.staging.services = c.env.staging.services.filter(
+          (s: { binding: string }) => s.binding !== "BROKER",
+        );
+      },
+      (c: typeof rawRedlineCfg) => {
+        c.env.staging.services.find(
+          (s: { binding: string }) => s.binding === "BROKER",
+        ).service = "oa-p-auth-broker";
+      },
+      (c: typeof rawRedlineCfg) => {
+        c.env.staging.services.find(
+          (s: { binding: string }) => s.binding === "BROKER",
+        ).entrypoint = "BrokerGate";
+      },
+      (c: typeof rawRedlineCfg) => {
+        c.env.staging.services.find(
+          (s: { binding: string }) => s.binding === "BROKER",
+        ).environment = "production";
+      },
+      (c: typeof rawRedlineCfg) => {
+        c.services = [{ binding: "BROKER", service: "oa-s-auth-broker" }];
       },
     ]) {
       const drifted = structuredClone(rawRedlineCfg);

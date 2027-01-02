@@ -36,7 +36,10 @@ jq -e --arg app "$app" '
   $s.workers_dev == false and $s.preview_urls == false and
   $s.route == null and ($s.routes // []) == [] and
   $s.define.__OA_TEST_HOOKS_ALLOWED__ == "true" and
-  $s.services == [{binding:"TENANT_CONFIG",service:"oa-s-provisioner",entrypoint:"RedlineWakeConfig"}] and
+  ($s.services | type == "array" and (sort_by(.binding) == [
+    {binding:"BROKER",service:"oa-s-auth-broker"},
+    {binding:"TENANT_CONFIG",service:"oa-s-provisioner",entrypoint:"RedlineWakeConfig"}
+  ])) and
   $s.r2_buckets == [{binding:"FILES",bucket_name:"oa-s-redline-files"}] and
   $s.vectorize == [
     {binding:"RECALL_INDEX",index_name:"oa-s-redline-recall"},
@@ -83,7 +86,7 @@ probe() {
     .result.bindings as $b |
     def oftype($type): [$b[] | select(.type == $type)];
     ([
-      ["service","TENANT_CONFIG"], ["ai","AI"],
+      ["service","TENANT_CONFIG"], ["service","BROKER"], ["ai","AI"],
       ["plain_text","AI_GATEWAY_ID"],
       ["vectorize","RECALL_INDEX"], ["vectorize","LIBRARY_BENCH_INDEX"],
       ["r2_bucket","FILES"], ["assets","ASSETS"], ["browser","BROWSER"],
@@ -105,9 +108,14 @@ probe() {
         (.name == "LIBRARY_BENCH_INDEX" and .index_name == "oa-s-library-bench-bge-384")
       )) and
     (oftype("service") |
-      length == 1 and
-      all(.name == "TENANT_CONFIG" and .service == "oa-s-provisioner" and .entrypoint == "RedlineWakeConfig"
-          and (.environment == null or .environment == "production"))) and
+      any(.name == "TENANT_CONFIG" and .service == "oa-s-provisioner" and .entrypoint == "RedlineWakeConfig"
+          and (.environment == null or .environment == "production")) and
+      all(
+        (.environment == null or .environment == "production") and (
+          (.name == "TENANT_CONFIG" and .service == "oa-s-provisioner" and .entrypoint == "RedlineWakeConfig") or
+          (.name == "BROKER" and .service == "oa-s-auth-broker" and .entrypoint == null)
+        )
+      )) and
     (oftype("durable_object_namespace") |
       any(.name == "WORKSPACE_DB" and .class_name == "WorkspaceDbDO") and
       all((.script_name == null or .script_name == $app)

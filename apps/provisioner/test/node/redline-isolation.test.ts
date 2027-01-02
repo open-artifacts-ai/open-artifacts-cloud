@@ -22,8 +22,18 @@ it("keeps test hooks, storage and wake access isolated from both ordinary Worker
         entrypoint: "RedlineWakeConfig",
         service: "oa-s-provisioner",
       },
+      {
+        binding: "BROKER",
+        service: "oa-s-auth-broker",
+      },
     ],
   });
+  expect(s.services).toHaveLength(2);
+  expect(
+    s.services.some(
+      (svc: { service: string }) => svc.service === "oa-p-auth-broker",
+    ),
+  ).toBe(false);
   expect(s.routes).toBeUndefined();
   expect(s.vars).toEqual({ AI_GATEWAY_ID: "oa-staging" });
   expect(s.vars.AI_GATEWAY_ID).not.toBe("oa-prod");
