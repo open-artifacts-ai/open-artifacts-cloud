@@ -1146,6 +1146,7 @@ export const CHAINS: readonly Chain[] = [
       "P43",
       "P47",
       "P48",
+      "P54",
       "P25",
     ],
   },
@@ -3322,6 +3323,102 @@ export const PROBES: readonly Probe[] = [
         if (!found)
           throw new ProbeFail(`P48 R2 q=${field}: rl-a is not in the results`);
       }
+      return pass();
+    },
+  },
+  {
+    id: "P54",
+    title:
+      "SHARED_ONLY refuses dedicated creates and OIDC /mcp works on shared installs (tools/list, get_world, get_install, shared write refusals)",
+    run: async (run) => {
+      // 1. Dedicated OIDC create is refused before admission with 409 invalid_state
+      // and leaves the slug unreserved (cloud #990).
+      const slug = run.slug("d");
+      const created = await run.v1("/installs", {
+        body: oidcCreate(run, slug, run.rid("p54-dedicated"), run.c.version),
+      });
+      expect(created, 409, "P54 dedicated create", "invalid_state");
+      const s = await run.v1(`/slugs/${slug}`, { read: true });
+      expect(s, 200, "P54 slug");
+      if ((s.json as { status?: unknown })?.status !== "ok")
+        throw new ProbeFail(
+          `P54: refused dedicated create reserved slug (${desc(s)})`,
+        );
+
+      // 2. OIDC on /mcp: initialize, tools/list, get_world, get_install (rl-a and
+      // non-rl scoping), and sharedRunWrite refusals on shared test-hooks rl-a
+      // (both delete_install and upgrade_install are rejected with forbidden
+      // before confirm_mismatch / R5 planning; rl-a stays active).
+      const init = await mcp(run, "initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "oa-redline", version: "1" },
+      });
+      if (init.status !== 200 || !init.rpc?.result)
+        throw new ProbeFail(`P54 initialize: ${desc(init)}`);
+      const list = await mcp(run, "tools/list", {});
+      const names = (
+        (list.rpc?.result as { tools?: { name: string }[] })?.tools ?? []
+      )
+        .map((t) => t.name)
+        .sort();
+      const want = [...ADMIN_TOOL_NAMES, ...HOSTED_TOOL_NAMES].sort();
+      if (!isDeepStrictEqual(names, want))
+        throw new ProbeFail(
+          `P54: tools/list names differ from ADMIN_TOOLS + hosted tools: missing [${want.filter((n) => !names.includes(n)).join(", ")}], unexpected [${names.filter((n) => !want.includes(n)).join(", ")}]`,
+        );
+      const world = await tool(run, "get_world", {});
+      const rest = await run.v1("/world", { read: true });
+      if (rest.status === 200) {
+        if (world.isError)
+          throw new ProbeFail(`P54 get_world: ${toolCode(world)}`);
+      } else if (!world.isError || toolCode(world) !== errCode(rest))
+        throw new ProbeFail(
+          `P54 get_world: ${toolCode(world) ?? "ok"} on /mcp, ${desc(rest)} on /v1`,
+        );
+      const gi = await tool(run, "get_install", { id: run.c.rlA.id });
+      const gr = await ownDetail(run, run.c.rlA.id);
+      if (gi.isError || !isDeepStrictEqual(gi.structuredContent, gr.json))
+        throw new ProbeFail(
+          "P54: get_install differs from GET /v1/installs/:id",
+        );
+      const other = await panelInstall(run);
+      if (other) {
+        const o = await tool(run, "get_install", { id: other });
+        if (!o.isError || toolCode(o) !== "not_found")
+          throw new ProbeFail(
+            "P54: get_install of a non-rl install is not not_found",
+          );
+      }
+      const del = await tool(run, "delete_install", {
+        id: run.c.rlA.id,
+        requestId: run.rid("p54-del"),
+        confirmSlug: "rl-wrong",
+      });
+      if (!del.isError || toolCode(del) !== "forbidden")
+        throw new ProbeFail(
+          `P54 delete_install on shared rl-a: want forbidden, got ${toolCode(del) ?? "ok"}`,
+        );
+      if (
+        ((await ownDetail(run, run.c.rlA.id)).json as InstallDetail).state !==
+        "active"
+      )
+        throw new ProbeFail("P54: delete_install changed rl-a");
+      const up = await tool(run, "upgrade_install", {
+        id: run.c.rlA.id,
+        requestId: run.rid("p54-up"),
+        version: run.c.version,
+        nonAdditive: true,
+      });
+      if (!up.isError || toolCode(up) !== "forbidden")
+        throw new ProbeFail(
+          `P54 upgrade_install on shared rl-a: want forbidden, got ${toolCode(up) ?? "ok"}`,
+        );
+      if (
+        ((await ownDetail(run, run.c.rlA.id)).json as InstallDetail).state !==
+        "active"
+      )
+        throw new ProbeFail("P54: upgrade_install changed rl-a");
       return pass();
     },
   },

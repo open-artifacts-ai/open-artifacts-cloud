@@ -539,6 +539,139 @@ export const RETIRED_PROBES: Readonly<Partial<Record<ProbeId, Citation[]>>> =
         "suspend rl-busb: its daemon socket closes within 30 s with 4403, reconnects at 10, 60 and 125 s get dispatch's paused answer and never 101, rl-busa's socket stays open; after the resume the same token connects, the pending mail is there and the hub is intact",
       ),
     ],
+    // Cloud #990: Workers for Platforms retired (SHARED_ONLY="1"). Dedicated-only
+    // nightly probes retire to PR CI unit coverage; P54 proves live on staging
+    // that SHARED_ONLY refuses dedicated creates and preserves OIDC /mcp checks.
+    P13: [
+      c(
+        `${PROV}/writes.test.ts`,
+        "R4 topology selection",
+        "refuses a dedicated create and lifecycle write before admission on a shared-only platform",
+      ),
+      c(
+        `${PROV}/writes.test.ts`,
+        "R4 create by an admin session",
+        "replays the same requestId and body: same job, one Workflow, oa-idempotent-replay",
+      ),
+    ],
+    // Dedicated async pre-route creates are retired under SHARED_ONLY="1".
+    // Unmapped hosts returning 404 before routing and inventory reporting
+    // mode: null for unmapped hosts remain covered in dispatch and inventory tests.
+    P15: [
+      c(
+        `${PROV}/writes.test.ts`,
+        "R4 topology selection",
+        "refuses a dedicated create and lifecycle write before admission on a shared-only platform",
+      ),
+      c(
+        "apps/dispatch/test/dispatch.test.ts",
+        "dispatch",
+        "unmapped host → 404 with a generic body and nothing dispatched",
+      ),
+      c(
+        "apps/inventory/test/hosts.test.ts",
+        "GET /hosts?host=",
+        "unparseable values, platform principals and a miss are null",
+      ),
+    ],
+    P20: [
+      c(
+        "apps/provisioner/test/node/shared.test.ts",
+        "shared installs",
+        "runs the prod shared lifecycle and login changes through ManageInstall",
+      ),
+      c(
+        "tests/redline/live/bus.test.ts",
+        "bus",
+        "suspend rl-busb: its daemon socket closes within 30 s with 4403, reconnects at 10, 60 and 125 s get dispatch's paused answer and never 101, rl-busa's socket stays open; after the resume the same token connects, the pending mail is there and the hub is intact",
+      ),
+    ],
+    P21: [
+      c(
+        "apps/provisioner/test/node/shared.test.ts",
+        "shared installs",
+        "runs the prod shared lifecycle and login changes through ManageInstall",
+      ),
+      c(
+        "tests/redline/live/bus.test.ts",
+        "bus",
+        "suspend rl-busb: its daemon socket closes within 30 s with 4403, reconnects at 10, 60 and 125 s get dispatch's paused answer and never 101, rl-busa's socket stays open; after the resume the same token connects, the pending mail is there and the hub is intact",
+      ),
+    ],
+    P22: [
+      c(
+        "apps/provisioner/test/node/shared.test.ts",
+        "shared installs",
+        "runs the prod shared lifecycle and login changes through ManageInstall",
+      ),
+      c(
+        "apps/provisioner/test/node/manage.test.ts",
+        "suspend, resume, delete, restore (5.5, 5.6)",
+        "delete closes and starts the grace; restore reopens (paused if it was suspended)",
+      ),
+    ],
+    P23: [
+      c(
+        "apps/provisioner/test/node/shared.test.ts",
+        "shared installs",
+        "gates stale KV immediately, permits internal wakes, preserves siblings and purges only the target",
+      ),
+      c(
+        "apps/provisioner/test/node/manage.test.ts",
+        "purge and discard (5.6, 2.5 item 4)",
+        "an admin purge of a deleting install tears it down; no HOSTS key is left",
+      ),
+    ],
+    P31: [
+      c(
+        "apps/provisioner/test/node/manage.test.ts",
+        "upgrade and rollback (5.4)",
+        "rollback: back on previous_version; a replay changes nothing",
+      ),
+    ],
+    P32: [
+      c(
+        `${PROV}/writes.test.ts`,
+        "R4 topology selection",
+        "refuses a dedicated create and lifecycle write before admission on a shared-only platform",
+      ),
+      c(
+        "apps/provisioner/test/node/manage.test.ts",
+        "purge and discard (5.6, 2.5 item 4)",
+        "discard: a failed create with no installs row is freed in D1 only",
+      ),
+    ],
+    P45: [
+      c(
+        `${PROV}/mcp.test.ts`,
+        "server identity, tools, resources, prompts (9A.5)",
+        "tools/list is ADMIN_TOOLS in order: derived input, output schema, annotations",
+      ),
+      c(
+        `${PROV}/mcp.test.ts`,
+        "parity with /v1 (12.1): reads",
+        "every read tool equals its route's body for an oat_",
+      ),
+      c(
+        `${PROV}/mcp.test.ts`,
+        "parity with /v1 (12.1): writes",
+        "confirm_mismatch, out of scope, and R11 on deleting with details",
+      ),
+    ],
+    P52: [
+      c(
+        "apps/provisioner/test/node/manage.test.ts",
+        "upgrade and rollback (5.4)",
+        "an upgrade whose health fails stays on `to`: upgrade_incomplete, never reverted (#1106)",
+      ),
+    ],
+    P53: [
+      c(
+        "apps/provisioner/test/node/manage.test.ts",
+        "#1501: a row left upgrading on `to` by a killed attempt (it died after the version write)",
+        "the same job's retry renders again and finishes active on `to`",
+      ),
+    ],
   });
 
 /** The probe ids out of the live run. */
@@ -554,7 +687,9 @@ const PROBE_CASES: Retired[] = PROBES.filter((p) =>
     `provisioning > ${p.id}: ${p.title}`,
     p.id === "P51"
       ? `${DELETED}: repeats the bus file's suspend case; the bus is off on rl-l (HOSTED_BUS_LIFTED false)`
-      : `${PR_CI}: a rule in code`,
+      : p.id === "P15"
+        ? "retired under SHARED_ONLY (cloud #990): dedicated async pre-route creates are disabled; unmapped host 404 and inventory mode null remain covered in PR CI"
+        : `${PR_CI}: a rule in code`,
     RETIRED_PROBES[p.id] ?? [],
   ),
 );

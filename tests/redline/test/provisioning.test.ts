@@ -127,7 +127,21 @@ async function runChains(
 }> {
   const pat = await bringUp(f);
   const run = new Run(CONFIG, { ...f.io, rlAPat: () => pat });
-  const plan = startChains(run, o);
+  const defaultOpts: Parameters<typeof startChains>[1] = f.sharedOnly
+    ? {
+        chains: CHAINS.map((c) => ({
+          ...c,
+          probes: c.probes.filter((id) => !RETIRED_PROBE_IDS.has(id)),
+        })),
+        after: AFTER_CHAINS.filter((id) => !RETIRED_PROBE_IDS.has(id)),
+      }
+    : {
+        chains: CHAINS.map((c) => ({
+          ...c,
+          probes: c.probes.filter((id) => id !== "P54"),
+        })),
+      };
+  const plan = startChains(run, { ...defaultOpts, ...o });
   const out = new Map<ProbeId, Outcome | string>();
   for (const [id, r] of plan.outcomes) {
     try {
@@ -161,12 +175,12 @@ const level = (o: Outcome | string | undefined) =>
 vi.mock("../src/bus-gate.ts", () => ({ HOSTED_BUS_LIFTED: true }));
 
 describe("the probes on a conforming staging fake", () => {
-  it("covers P1-P53 exactly once: a probe, or removed with the issue that says why", () => {
+  it("covers P1-P54 exactly once: a probe, or removed with the issue that says why", () => {
     const removed = Object.keys(REMOVED_PROBES);
     const ids = [...PROBES.map((p) => p.id), ...removed]
       .map((id) => Number(id.slice(1)))
       .sort((a, b) => a - b);
-    expect(ids).toEqual(Array.from({ length: 53 }, (_, i) => i + 1));
+    expect(ids).toEqual(Array.from({ length: 54 }, (_, i) => i + 1));
     expect(removed.sort()).toEqual(["P35", "P46", "P50", "P7"]);
     expect(REMOVED_PROBES.P35).toMatch(/^#1260: /);
     expect(REMOVED_PROBES.P50).toMatch(/^#1078: /);
@@ -203,7 +217,9 @@ describe("the probes on a conforming staging fake", () => {
   it("every probe passes but the gated and unprovable ones", async () => {
     const out = await runAll(fakeApi());
     const levels = Object.fromEntries([...out].map(([k, v]) => [k, level(v)]));
-    const expected = Object.fromEntries(PROBES.map((p) => [p.id, "pass"]));
+    const expected = Object.fromEntries(
+      PROBES.filter((p) => p.id !== "P54").map((p) => [p.id, "pass"]),
+    );
     Object.assign(expected, {
       P29: "unproven-live",
       P30: "unproven-live",
@@ -219,6 +235,39 @@ describe("the probes on a conforming staging fake", () => {
       )
       .map(([k]) => k);
     expect(preProd.filter((k) => level(out.get(k)) !== "pass")).toEqual([]);
+  });
+
+  it("live shared-only suite (cloud #990): every live probe passes on SHARED_ONLY and P54 catches regressions", async () => {
+    const f = fakeApi({ sharedOnly: true });
+    const out = await runAll(f);
+    const live = PROBES.filter((p) => !RETIRED_PROBE_IDS.has(p.id));
+    const expected = Object.fromEntries(live.map((p) => [p.id, "pass"]));
+    expected.P29 = "unproven-live";
+    expect(Object.fromEntries([...out].map(([k, v]) => [k, level(v)]))).toEqual(
+      expected,
+    );
+    expect(f.creates).toEqual([]);
+
+    for (const [fault, match] of [
+      ["p54_dedicated_allowed", /P54 dedicated create: want 409/],
+      [
+        "p54_delete_allowed",
+        /P54 delete_install on shared rl-a: want forbidden/,
+      ],
+      [
+        "p54_upgrade_allowed",
+        /P54 upgrade_install on shared rl-a: want forbidden/,
+      ],
+      ["p45_extra_tool", /P54: tools\/list names differ/],
+      ["p45_changed_install", /P54: get_install differs/],
+    ] as const) {
+      const bad = fakeApi({ sharedOnly: true });
+      bad.faults.add(fault);
+      const run = new Run(CONFIG, bad.io);
+      const p54 = PROBES.find((p) => p.id === "P54");
+      if (!p54) throw new Error("missing P54");
+      await expect(runProbe(p54, run, new Set()), fault).rejects.toThrow(match);
+    }
   });
 
   // A renamed probe title is a required case that did not run plus a case not
@@ -246,7 +295,7 @@ describe("the probes on a conforming staging fake", () => {
     expect([...listed].filter((k) => !named.has(k)).map(show)).toEqual([]);
     expect([...named].filter((k) => !listed.has(k)).map(show)).toEqual([]);
     expect(listed.size).toBe(live.length);
-    expect(RETIRED_PROBE_IDS.size).toBe(27);
+    expect(RETIRED_PROBE_IDS.size).toBe(38);
     for (const id of RETIRED_PROBE_IDS)
       expect(
         PROBES.some((p) => p.id === id),
@@ -2679,7 +2728,9 @@ describe("the run's cleanup", () => {
 
 describe("the chains run at once (startChains)", () => {
   const HAPPY: Record<string, string> = {
-    ...Object.fromEntries(PROBES.map((p) => [p.id, "pass"])),
+    ...Object.fromEntries(
+      PROBES.filter((p) => p.id !== "P54").map((p) => [p.id, "pass"]),
+    ),
 
     P29: "unproven-live",
     P30: "unproven-live",

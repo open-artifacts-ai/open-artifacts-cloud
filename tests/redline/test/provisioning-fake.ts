@@ -190,9 +190,16 @@ export type Fault =
   /** P53: the retry finishes before the first poll; the job keeps the kill's error code. */
   | "p53_fast_retry"
   /** P53: as p53_fast_retry, but the job keeps no trace of the kill. */
-  | "p53_fast_retry_silent";
+  | "p53_fast_retry_silent"
+  /** P54: dedicated OIDC create is accepted even in sharedOnly mode. */
+  | "p54_dedicated_allowed"
+  /** P54: shared rl-a delete bypasses sharedRunWrite forbidden refusal. */
+  | "p54_delete_allowed"
+  /** P54: shared rl-a upgrade bypasses sharedRunWrite forbidden refusal. */
+  | "p54_upgrade_allowed";
 
 export interface FakeApi {
+  sharedOnly: boolean;
   fetch: typeof fetch;
   io: ProvIo;
   installs: Map<string, FInstall>;
@@ -263,7 +270,8 @@ let seq = 0;
 const ulid = () => `01${String(++seq).padStart(24, "0")}`;
 const iid = (n: number) => `i${String(n).padStart(11, "0")}`;
 
-export function fakeApi(): FakeApi {
+export function fakeApi(opts: { sharedOnly?: boolean } = {}): FakeApi {
+  const sharedOnly = opts.sharedOnly === true;
   const clock = { t: 1_800_000_000_000 };
   const installs = new Map<string, FInstall>();
   const jobs = new Map<string, FJob>();
@@ -351,7 +359,11 @@ export function fakeApi(): FakeApi {
     installs.set(x.id, x);
     return x;
   };
-  add({ id: CONFIG.rlA.id, slug: "rl-a", version: "0.81.0" });
+  add({
+    id: CONFIG.rlA.id,
+    slug: "rl-a",
+    version: sharedOnly ? CONFIG.version : "0.81.0",
+  });
   add({ id: CONFIG.rlB.id, slug: "rl-b", version: "0.82.0" });
   // Listed first: a deleted panel install P10 and P45 must skip.
   add({ slug: "gone", testHooks: false, owner: "admin", state: "deleted" });
@@ -681,6 +693,8 @@ export function fakeApi(): FakeApi {
         body.testHooks !== true
       )
         return err(403, "forbidden");
+      if (sharedOnly && !user && !faults.has("p54_dedicated_allowed"))
+        return err(409, "invalid_state");
       // One live install per account (signup_accounts): freed only on a
       // failed create or 7 days after a purge, never within a run.
       if (user && signupAccounts.has(p)) return err(409, "signup_limit");
@@ -762,6 +776,10 @@ export function fakeApi(): FakeApi {
     const confirm = () => body.confirmSlug === i.slug;
     switch (op) {
       case "upgrade": {
+        // Matches real apps/provisioning lifecycleWrite -> sharedRunWrite (writes.ts:530, jobs.ts:658):
+        // OIDC writes other than R26 on shared test-hooks installs fail closed with 403 forbidden.
+        if (sharedOnly && i.testHooks && !faults.has("p54_upgrade_allowed"))
+          return err(403, "forbidden");
         const to = (body.version as string | undefined) ?? PLATFORM;
         if (ahead(to)) return err(409, "release_ahead_of_platform");
         if (i.version && to <= i.version) return err(409, "downgrade_refused");
@@ -850,6 +868,10 @@ export function fakeApi(): FakeApi {
         return ok({ job: jobView(j, false), install: summary(i) }, 202);
       }
       case "delete": {
+        // Matches real apps/provisioning lifecycleWrite -> sharedRunWrite (writes.ts:530, jobs.ts:658):
+        // OIDC delete on shared test-hooks installs fails closed with 403 forbidden before confirm_mismatch.
+        if (sharedOnly && i.testHooks && !faults.has("p54_delete_allowed"))
+          return err(403, "forbidden");
         if (!confirm()) return err(400, "confirm_mismatch");
         const j = startJob(i, "delete", p, {
           onDone: () => {
@@ -1337,6 +1359,7 @@ export function fakeApi(): FakeApi {
   };
   void panel;
   return {
+    sharedOnly,
     fetch: io.fetch,
     io,
     installs,

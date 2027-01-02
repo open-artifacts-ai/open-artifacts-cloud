@@ -200,8 +200,8 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
       "oa-p-provisioner",
       "oa-p-provisioning",
     ];
-    // v0.154.0 predates prod's BILLING, JOB_WAIT (cloud #264) and LOGIN bindings:
-    // its live Workers have none of them.
+    // v0.154.0 predates prod's BILLING, JOB_WAIT (cloud #264), LOGIN and shared runtime
+    // bindings (DISPATCHER is already in NEXT for dispatch/provisioner/scheduler).
     const live = (key: string) => {
       const next = JSON.parse(NEXT[key] as string);
       next.result.observability = { enabled: false };
@@ -210,7 +210,11 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
           b.name !== "BILLING" &&
           b.name !== "JOB_WAIT" &&
           b.name !== "LOGIN" &&
-          b.name !== "ADMIN_OBSERVABILITY",
+          b.name !== "ADMIN_OBSERVABILITY" &&
+          b.name !== "TENANT_CONFIG" &&
+          !b.name.startsWith("SHARED_") &&
+          !b.name.startsWith("REDLINE_") &&
+          b.name !== "DISPATCH_NAMESPACE_RETIRED",
       );
       return JSON.stringify(next);
     };
@@ -256,7 +260,10 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
             b.name !== "MEMBER_INDEX" &&
             b.name !== "OPTOUT_ROOT_KEY" &&
             b.name !== "POSTHOG_HOST" &&
-            b.name !== "CUSTOM_DOMAINS_DEPLOY",
+            b.name !== "CUSTOM_DOMAINS_DEPLOY" &&
+            b.name !== "HOSTS" &&
+            b.name !== "BROKER_REGISTRY" &&
+            b.name !== "DIRECTORY_REGISTRY",
         );
       return JSON.stringify(next);
     };
@@ -286,12 +293,12 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
           configs,
           exists: [...PROD_WORKERS, ...SCHED_DEPS("p")],
           next,
-        }).run(
-          target,
-          target === "inventory"
+        }).run(target, {
+          SHARED_RUNTIME_STAGE: "0",
+          ...(target === "inventory"
             ? { GITHUB_REPOSITORY: invVars.OIDC_REPOSITORY ?? "o/r" }
-            : {},
-        );
+            : {}),
+        });
         expect(r.err).toBe("");
         expect(r.code).toBe(0);
         expect(r.out).toContain(`prod ${target}: deployed and verified`);
@@ -412,13 +419,22 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
       vars: Record<string, string> = {},
     ) => {
       const p = env[0] as "s" | "p";
-      // Historical scheduler configs predate these bindings.
+      // Historical scheduler configs predate shared-runtime bindings.
+      const isLegacy = !config.includes('"SHARED_TASKS"');
       const live = JSON.parse(next);
       for (const name of [
         "BILLING",
         "JOB_WAIT",
         "LOGIN",
         "ADMIN_OBSERVABILITY",
+        ...(isLegacy
+          ? [
+              "SHARED_TASKS",
+              "TENANT_CONFIG",
+              "REDLINE_TASKS",
+              "REDLINE_SHARED_RUNS",
+            ]
+          : []),
       ]) {
         if (!config.includes(JSON.stringify(name)))
           live.result.bindings = live.result.bindings.filter(
@@ -434,6 +450,7 @@ describe("deploy-hosted-platform.sh (bindings and alerts)", () => {
         {
           env: {
             ...ENV,
+            ...(isLegacy ? { SHARED_RUNTIME_STAGE: "0" } : {}),
             ...ALERTS,
             STATE: s.state,
             DEPLOY_WRAPPER: wrapperStub(s.sb.dir),

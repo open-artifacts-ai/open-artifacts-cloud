@@ -59,15 +59,16 @@ describe("retired live cases (#1235)", () => {
       m.some((c) => c.file === file && c.name === name);
     // Public pins can add surfaces. Only the reviewed cases retire.
     expect(m.filter((c) => c.file !== "live/surfaces.test.ts")).toHaveLength(
-      40,
+      30,
     );
     const retiredActive = probeCases().filter((p) =>
       RETIRED_SURFACE_NAMES.has(p.name),
     ).length;
     expect(RETIRED_SURFACE_NAMES.size).toBe(205);
-    // 79 non-surface retired cases plus every still-present retired surface probe
+    // 90 non-surface retired cases (79 from #264 + 11 dedicated-only probes retired
+    // in cloud #990) plus every still-present retired surface probe
     // (dropping a retired route in public removes it from probeCases() cleanly).
-    expect(SPLIT_RETIRED).toHaveLength(79 + retiredActive);
+    expect(SPLIT_RETIRED).toHaveLength(90 + retiredActive);
     for (const r of SPLIT_RETIRED)
       expect(has(r.file, r.name), r.name).toBe(false);
     for (const [file, name] of [
@@ -114,23 +115,20 @@ describe("retired live cases (#1235)", () => {
       ],
     ] as const)
       expect(has(file, name), name).toBe(true);
-    // P4 and P12 have no named PR test for every leg: kept live.
+    // Kept live provisioning probes under SHARED_ONLY (cloud #990).
     for (const id of [
       "P4",
+      "P6",
       "P12",
-      "P15",
-      "P20",
-      "P21",
-      "P22",
-      "P23",
+      "P24",
       "P25",
+      "P27",
+      "P28",
       "P29",
-      "P31",
-      "P32",
       "P34",
-      "P45",
-      "P52",
-      "P53",
+      "P36",
+      "P38",
+      "P54",
     ])
       expect(
         m.some((c) => c.name.startsWith(`provisioning > ${id}: `)),

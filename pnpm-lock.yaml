@@ -1946,6 +1946,9 @@ importers:
       '@oa/dashboard':
         specifier: workspace:*
         version: link:../../apps/dashboard
+      '@oa/dispatch':
+        specifier: workspace:*
+        version: link:../../apps/dispatch
       '@oa/provisioner':
         specifier: workspace:*
         version: link:../../apps/provisioner

@@ -47,6 +47,10 @@ describe("wrangler-env.ts", () => {
       env: { prod: { vars: { SHARED_ONLY: "1" } } },
     });
     expect(() => dedicatedConfig(tag, "prod")).toThrow(/shared runtime/);
+    // Step 2a keeps DISPATCHER bound until live provisioning serves SHARED_ONLY=1 (cloud #990).
+    for (const app of ["dispatch", "mcp-gateway", "provisioner", "scheduler"])
+      for (const env of ["staging", "prod"] as const)
+        expect(committedDispatcher(cfg(app), env), `${app} ${env}`).toBe(true);
   });
 
   it("binds the red-line Worker on staging alone, with the run switch equal on both sides", () => {
@@ -110,6 +114,10 @@ describe("wrangler-env.ts", () => {
   it.each(["staging", "prod"] as const)(
     "strips only %s shared bindings before bootstrap",
     (env) => {
+      // Committed provisioning has SHARED_ONLY=1 (cloud #990), so dedicatedConfig refuses it directly.
+      expect(() => dedicatedConfig(cfg("provisioning"), env)).toThrow(
+        /shared runtime/,
+      );
       for (const app of [
         "dispatch",
         "mcp-gateway",
@@ -117,8 +125,10 @@ describe("wrangler-env.ts", () => {
         "provisioning",
         "provisioner",
       ]) {
-        const src = cfg(app);
-        const before = JSON.parse(stripJsonc(src)).env;
+        const parsed = JSON.parse(stripJsonc(cfg(app)));
+        if (app === "provisioning") delete parsed.env[env].vars.SHARED_ONLY;
+        const src = JSON.stringify(parsed);
+        const before = parsed.env;
         const after = dedicatedConfig(src, env).env;
         const other = env === "prod" ? "staging" : "prod";
         expect(after[other]).toEqual(before[other]);

@@ -16,15 +16,10 @@ export const CASES_ADDED_SINCE_1730: readonly { file: string; name: string }[] =
       file: "live/bus.test.ts",
       name: "bus > suspend rl-busb: its daemon socket closes within 30 s with 4403, reconnects at 10, 60 and 125 s get dispatch's paused answer and never 101, rl-busa's socket stays open; after the resume the same token connects, the pending mail is there and the hub is intact",
     },
-    // #1106: a failed upgrade stays on the new version (staging proof of the forward-fix leg).
+    // cloud #990: WfP retired (SHARED_ONLY="1"); proves dedicated refusal and OIDC /mcp on shared rl-a.
     {
       file: "live/provisioning.test.ts",
-      name: "provisioning > P52: a failed upgrade stays forward (#1106): rl-f's health check is failed after the upload, and it stays on the new version",
-    },
-    // #1501: a killed upgrade is retried by its own job (staging proof).
-    {
-      file: "live/provisioning.test.ts",
-      name: "provisioning > P53: a killed upgrade is retried by its own job (#1501): rl-f-k's first attempt dies after its version write with the row upgrading, the job's retry takes the lease and finishes active on the new version",
+      name: "provisioning > P54: SHARED_ONLY refuses dedicated creates and OIDC /mcp works on shared installs (tools/list, get_world, get_install, shared write refusals)",
     },
     // #3847 (#1217): /mcp and /memory/mcp OAuth tokens do not cross endpoints.
     {

@@ -4,8 +4,6 @@ import { describe, expect, it } from "vitest";
 import {
   CLIENT,
   clean,
-  DIRREG,
-  HOSTS,
   NEXT,
   noDeploy,
   OAUTH,
@@ -35,13 +33,6 @@ describe("deploy-hosted-platform.sh", () => {
     "bootstrapped %s runtime",
     (env) => {
       const p = env === "prod" ? "p" : "s";
-      const config = {
-        SHARED_APP: ["shared-app", "SharedGateway"],
-        TENANT_CONFIG: ["provisioner", "TenantConfigService"],
-        SHARED_SIGNUPS: ["provisioner", "SharedSignups"],
-        SHARED_CONTROL: ["scheduler", "SharedControl"],
-        SHARED_TASKS: ["shared-app", "SharedTasks"],
-      } as const;
       const exists = [
         ...SCHED_DEPS(p),
         `oa-${p}-shared-app`,
@@ -59,57 +50,16 @@ describe("deploy-hosted-platform.sh", () => {
           const key = `oa-${p}-${app}`;
           const settings = JSON.parse(NEXT[key] as string);
           const bindings = settings.result.bindings;
-          if (app === "provisioning")
-            bindings.push({
-              name: "SHARED_NEW_SIGNUPS",
-              type: "plain_text",
-              text: "1",
-            });
-          if (app === "provisioner") {
-            for (const [name, namespace_id] of Object.entries({
-              HOSTS,
-              BROKER_REGISTRY: REG,
-              DIRECTORY_REGISTRY: DIRREG,
-            })) {
-              bindings.push({ name, type: "kv_namespace", namespace_id });
-            }
-          }
-          if (env === "staging") {
-            for (const [name, service, entrypoint] of REDLINE[app])
-              bindings.push({ name, type: "service", service, entrypoint });
-            if (app === "scheduler" || app === "provisioning")
-              bindings.push({
-                name: "REDLINE_SHARED_RUNS",
-                type: "plain_text",
-                text: "1",
-              });
-            if (app === "provisioning") {
-              bindings.push({
-                name: "REDLINE_SHARED_ROLES",
-                type: "plain_text",
-                text: "1",
-              });
-              bindings.push({
-                name: "REDLINE_SHARED_INTERACTIVE",
-                type: "plain_text",
-                text: "1",
-              });
-            }
-          }
-          for (const name of names) {
-            const [worker, entrypoint] = config[name];
-            bindings.push({
-              name,
-              type: "service",
-              service: `oa-${p}-${worker}`,
-              entrypoint,
-            });
-          }
-          const deploy = (configs?: Record<string, string>, runtime = stage) =>
+          const deploy = (
+            configs?: Record<string, string>,
+            runtime = stage,
+            extraSetup: Parameters<typeof setup>[0] = {},
+          ) =>
             setup({
               configs,
               exists,
               next: { [key]: JSON.stringify(settings) },
+              ...extraSetup,
             }).run(app, runtime, env);
           return { bindings, deploy };
         }
@@ -118,10 +68,15 @@ describe("deploy-hosted-platform.sh", () => {
           const { bindings, deploy } = readback();
           const ok = deploy();
           expect(ok.code, ok.err).toBe(0);
-          bindings.at(-1).entrypoint = "WrongEntrypoint";
+          const targetName = names.at(-1);
+          const target = bindings.find(
+            (b: { name: string }) => b.name === targetName,
+          );
+          expect(target, targetName).toBeDefined();
+          target.entrypoint = "WrongEntrypoint";
           const bad = deploy();
           expect(bad.code).not.toBe(0);
-          expect(bad.err).toContain(`wrong ${env} ${names.at(-1)} binding`);
+          expect(bad.err).toContain(`wrong ${env} ${targetName} binding`);
         });
 
         it(`reads back ${app}'s red-line bindings, none on prod`, () => {
@@ -190,7 +145,7 @@ describe("deploy-hosted-platform.sh", () => {
         });
 
         if (app === "provisioning") continue;
-        it(`verifies ${app} without a namespace only on a shared-only tag`, () => {
+        it(`verifies ${app} without a namespace only when live provisioning already serves SHARED_ONLY=1`, () => {
           const { bindings, deploy } = readback();
           const source = readFileSync(
             join(root, "apps", app, "wrangler.jsonc"),
@@ -209,10 +164,66 @@ describe("deploy-hosted-platform.sh", () => {
           );
           expect(index).toBeGreaterThanOrEqual(0);
           const [old] = bindings.splice(index, 1);
-          const ok = deploy(configs);
+
+          // Live provisioning missing SHARED_ONLY=1 or holding a non-exact value
+          // (such as "1\n", which Bash command substitution would strip) refuses
+          // BEFORE deploying so deploy-env.sh can never promote provisioner without
+          // DISPATCHER while provisioning still allows dedicated admissions.
+          for (const [label, mutate] of [
+            [
+              "missing",
+              (bs: { name: string }[]) =>
+                bs.filter((b) => b.name !== "SHARED_ONLY"),
+            ],
+            [
+              "trailing newline",
+              (bs: { name: string; text?: string }[]) =>
+                bs.map((b) =>
+                  b.name === "SHARED_ONLY" ? { ...b, text: "1\n" } : b,
+                ),
+            ],
+          ] as const) {
+            const provBad = JSON.parse(NEXT[`oa-${p}-provisioning`] as string);
+            provBad.result.bindings = mutate(provBad.result.bindings);
+            const notLiveYet = deploy(configs, stage, {
+              exists: [...exists, `oa-${p}-provisioning`],
+              files: {
+                [`oa-${p}-provisioning.settings.json`]: JSON.stringify(provBad),
+              },
+            });
+            expect(notLiveYet.code, label).not.toBe(0);
+            expect(notLiveYet.err, label).toContain(
+              `requires live oa-${p}-provisioning with SHARED_ONLY=1`,
+            );
+            expect(notLiveYet.writes, label).toEqual([]);
+            expect(
+              notLiveYet.log.some((line) => line.startsWith("wrapper ")),
+              label,
+            ).toBe(false);
+          }
+
+          // Missing live provisioning Worker also refuses before deploying.
+          const missingProv = deploy(configs, stage, {
+            exists: exists.filter((w) => w !== `oa-${p}-provisioning`),
+            noProvisioning: true,
+          });
+          expect(missingProv.code).not.toBe(0);
+          expect(missingProv.err).toContain(
+            `requires live oa-${p}-provisioning with SHARED_ONLY=1`,
+          );
+          expect(
+            missingProv.log.some((line) => line.startsWith("wrapper ")),
+          ).toBe(false);
+
+          // Live provisioning already serving SHARED_ONLY=1 succeeds cleanly.
+          const ok = deploy(configs, stage, {
+            exists: [...exists, `oa-${p}-provisioning`],
+          });
           expect(ok.code, ok.err).toBe(0);
           bindings.push({ ...old, name: "STALE" });
-          const drift = deploy(configs);
+          const drift = deploy(configs, stage, {
+            exists: [...exists, `oa-${p}-provisioning`],
+          });
           expect(drift.code).not.toBe(0);
           expect(drift.err).toContain("DISPATCHER");
         });

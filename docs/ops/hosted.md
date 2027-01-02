@@ -1,4 +1,6 @@
-# Hosted (Workers for Platforms)
+# Hosted (Shared Runtime & Workers for Platforms history)
+
+> **Status (cloud #990):** All staging and production hosted workspaces run on the shared App runtime (`docs/ops/shared-runtime.md`). `SHARED_ONLY="1"` is enabled on `provisioning` (Step 2a), and `scripts/ops/deploy-hosted-platform.sh` requires live `oa-<p>-provisioning` to already serve `SHARED_ONLY="1"` before Step 2b drops `dispatch_namespaces` bindings across `dispatch`, `mcp-gateway`, `provisioner`, and `scheduler`, sets `DISPATCH_NAMESPACE_RETIRED="1"` on `provisioner`, and omits `dispatch_namespace` from `.github/hosted/{staging,prod}.json`. Additive `topology` schema and optional fail-closed `Env.DISPATCHER?` code paths remain intact for reversibility. The sections below retain the historical WfP architecture notes and operator runbooks.
 
 Planned runbook. The spike below (P1 Task 1) ran on 2026-10-21 in the throwaway namespace
 `oa-spike-staging` on the shared account 26ac34…, then was deleted.

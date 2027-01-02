@@ -160,3 +160,12 @@ Run by hand from `main` via **Actions > `hosted-backfill` > Run workflow** (`op:
 2. **Staging apply:** dispatch `hosted-backfill` with `op: byok-key`, `env: staging`, `dry_run: false`. Re-run staging dry-run and confirm `would_backfill == 0`, `pending_check == 0`, and `failed_total == 0`.
 3. **Production dry-run:** dispatch `hosted-backfill` with `op: byok-key`, `env: prod`, `dry_run: true`. Confirm `failed_total == 0` and attach the aggregate counts to an Open Artifacts Ask card for owner approval.
 4. **Production apply (after Ask card approval):** dispatch `hosted-backfill` with `op: byok-key`, `env: prod`, `dry_run: false`, `confirm: "write prod"`. Re-run prod dry-run to confirm `would_backfill == 0`, `pending_check == 0`, and `failed_total == 0` before enabling `ai.byok` on production.
+
+## Workers for Platforms retirement (cloud #990)
+
+Retiring Workers for Platforms (`dispatch_namespaces`) uses a strict two-step rollout enforced by `scripts/ops/deploy-hosted-platform.sh` because `scripts/ops/deploy-env.sh` promotes `provisioner` before `provisioning` (and rolls back `provisioning` before `provisioner`):
+
+1. **Step 2a (`SHARED_ONLY="1"` live first):** `apps/provisioning/wrangler.jsonc` sets `SHARED_ONLY: "1"` in both `staging` and `prod`, refusing dedicated creates, dedicated lifecycle writes, and topology migrations to `dedicated` before admission (`409 invalid_state`, `"Dedicated hosting is disabled"`). `dispatcher_pre` in `scripts/ops/deploy-hosted-platform.sh` requires live `oa-<p>-provisioning` to already serve `SHARED_ONLY="1"` (in addition to `SHARED_RUNTIME_STAGE=1` and committed `SHARED_ONLY="1"`) before any Worker may drop `dispatch_namespaces`.
+2. **Step 2b (drop bindings after Step 2a is live in staging and prod):** remove `dispatch_namespaces` from `apps/{dispatch,mcp-gateway,provisioner,scheduler}/wrangler.jsonc`, set `DISPATCH_NAMESPACE_RETIRED: "1"` on `apps/provisioner/wrangler.jsonc` (so `purgeRetained` skips WfP script deletion cleanly while still deleting retained D1 databases, OAuth KV namespaces, and R2 buckets), and omit `dispatch_namespace` from `.github/hosted/{staging,prod}.json`.
+
+All `topology` D1/KV columns and optional `Env.DISPATCHER?: DispatchNamespace` fail-closed code paths remain intact and additive so re-enabling dedicated WfP in the future is a pure configuration change.

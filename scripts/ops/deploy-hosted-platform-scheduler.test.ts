@@ -317,8 +317,8 @@ describe("deploy-hosted-platform.sh (scheduler and gates)", () => {
       exists: SCHED_DEPS("s"),
       next: {
         "oa-s-scheduler": (NEXT["oa-s-scheduler"] as string).replace(
-          '"service":"oa-s-provisioner"',
-          '"service":"oa-p-provisioner"',
+          '"name":"PROVISIONER","service":"oa-s-provisioner"',
+          '"name":"PROVISIONER","service":"oa-p-provisioner"',
         ),
       },
     }).run("scheduler", {}, "staging");
