@@ -3,7 +3,6 @@
   "alert_from": "alerts@mail.open-artifacts-staging.app",
   "app_zone": "open-artifacts-staging.app",
   "content_zone": "open-artifacts-staging.page",
-  "custom_domains_deploy": "on",
   "dispatch_namespace": "oa-staging",
   "email_daily_limit": 500,
   "email_zone": "open-artifacts-staging.app",
