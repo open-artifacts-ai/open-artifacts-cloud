@@ -296,7 +296,7 @@ inspect() {
         echo "$APP has a different fallback_origin: $fb_cur; refusing" >&2
         exit 1
       fi
-    elif [ "$(jq -r '.success == false and ([.errors[]?.code] | any(. == 1436 or . == 1551))' <<< "$fb_raw" 2> /dev/null)" = true ]; then
+    elif [ "$(jq -r '.success == false and (.errors | type == "array" and length > 0) and all(.errors[]; (type == "object") and (.code == 1436 or .code == 1551))' <<< "$fb_raw" 2> /dev/null)" = true ]; then
       CHANGES+=("fallback_origin $APP_ZONE fallback.$APP")
       [ -z "$rep" ] || say "$APP: set fallback_origin -> fallback.$APP"
     else
