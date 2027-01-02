@@ -64,6 +64,8 @@ case "$path" in
       ok "$(cat "$f" 2>/dev/null || echo "$body")"
     elif [ -f "$f" ]; then
       ok "$(cat "$f")"
+    elif [ -f "$STATE/fallback-origin-err-$z.json" ]; then
+      cat "$STATE/fallback-origin-err-$z.json"
     else
       echo '{"success":false,"errors":[{"code":1436,"message":"Custom Hostname Fallback Origin not found"}]}'
     fi ;;
@@ -692,6 +694,210 @@ describe("hosted-zones.sh", () => {
         "applied and read back: matches the expected set",
       );
       clean(apply);
+    });
+
+    it("treats Cloudflare error 1551 (Resource not found.) as unset fallback_origin, while still refusing unrelated errors", () => {
+      const notFound1551 = {
+        [`fallback-origin-err-${APPZ}.json`]:
+          '{"success":false,"errors":[{"code":1551,"message":"Resource not found."}]}',
+      };
+      const plan = setup(notFound1551).run("plan", "prod", {
+        CUSTOM_DOMAINS_DEPLOY: "on",
+      });
+      expect(plan.code, plan.err).toBe(0);
+      expect(plan.writes).toEqual([]);
+      expect(plan.out).toContain(
+        "open-artifacts.app: set fallback_origin -> fallback.open-artifacts.app",
+      );
+
+      const apply = setup(notFound1551).run("apply", "prod", {
+        CUSTOM_DOMAINS_DEPLOY: "on",
+      });
+      expect(apply.code, apply.err).toBe(0);
+      expect(apply.writes).toContain(
+        `WRITE PUT /zones/${APPZ}/custom_hostnames/fallback_origin {"origin":"fallback.open-artifacts.app"}`,
+      );
+      expect(apply.out).toContain(
+        "applied and read back: matches the expected set",
+      );
+      clean(apply);
+
+      for (const [code, message] of [
+        [9109, "Invalid access token"],
+        [1406, "Custom Hostnames not enabled for this zone"],
+        [10000, "Authentication error"],
+      ] as const) {
+        const refused = setup({
+          ...DONE,
+          [`fallback-${APPZ}.json`]: WILD,
+          [`fallback-origin-err-${APPZ}.json`]: JSON.stringify({
+            success: false,
+            errors: [{ code, message }],
+          }),
+        }).run("apply", "prod", { CUSTOM_DOMAINS_DEPLOY: "on" });
+        expect(refused.code, `code ${code}`).toBe(1);
+        expect(refused.err).toContain("read fallback_origin");
+        expect(refused.err).toContain(String(code));
+        expect(refused.writes).toEqual([]);
+      }
+    });
+
+    it("staging: allows single 1436/1551 fallback_origin errors and refuses mixed or malformed error arrays before any write", () => {
+      const STG_WORKERS = [
+        "oa-s-dispatch",
+        "oa-s-auth-broker",
+        "oa-s-directory-broker",
+        "oa-s-provisioning",
+      ];
+      const STG_BASE: Record<string, string> = {
+        ...DONE,
+        [`routes-${APPZ}.json`]: JSON.stringify([
+          ...JSON.parse(DONE[`routes-${APPZ}.json`] as string).map(
+            (r: { pattern: string; script: string }) => ({
+              pattern: r.pattern.replace(
+                "open-artifacts.app",
+                "open-artifacts-staging.app",
+              ),
+              script: r.script.replace("oa-p-", "oa-s-"),
+            }),
+          ),
+          {
+            pattern: "signup.open-artifacts-staging.app/*",
+            script: "oa-s-provisioning",
+          },
+        ]),
+        [`routes-${PAGEZ}.json`]: JSON.stringify([
+          {
+            pattern: "*.open-artifacts-staging.page/*",
+            script: "oa-s-dispatch",
+          },
+        ]),
+      };
+
+      for (const [label, payload] of [
+        [
+          "single 1436",
+          {
+            success: false,
+            errors: [
+              {
+                code: 1436,
+                message: "Custom Hostname Fallback Origin not found",
+              },
+            ],
+          },
+        ],
+        [
+          "single 1551",
+          {
+            success: false,
+            errors: [{ code: 1551, message: "Resource not found." }],
+          },
+        ],
+      ] as const) {
+        const files = {
+          ...STG_BASE,
+          [`fallback-origin-err-${APPZ}.json`]: JSON.stringify(payload),
+        };
+        const plan = setup(files, STG_WORKERS).run("plan", "staging", {
+          CUSTOM_DOMAINS_DEPLOY: "on",
+        });
+        expect(plan.code, `plan ${label}: ${plan.err}`).toBe(0);
+        expect(plan.writes, `plan ${label}`).toEqual([]);
+        expect(plan.out, `plan ${label}`).toContain(
+          "open-artifacts-staging.app: set fallback_origin -> fallback.open-artifacts-staging.app",
+        );
+
+        const apply = setup(files, STG_WORKERS).run("apply", "staging", {
+          CUSTOM_DOMAINS_DEPLOY: "on",
+        });
+        expect(apply.code, `apply ${label}: ${apply.err}`).toBe(0);
+        expect(apply.writes, `apply ${label}`).toContain(
+          `WRITE POST /zones/${APPZ}/dns_records {"type":"AAAA","name":"fallback","content":"100::","proxied":true}`,
+        );
+        expect(apply.writes, `apply ${label}`).toContain(
+          `WRITE PUT /zones/${APPZ}/custom_hostnames/fallback_origin {"origin":"fallback.open-artifacts-staging.app"}`,
+        );
+        expect(apply.writes, `apply ${label}`).toContain(
+          `WRITE POST /zones/${APPZ}/workers/routes {"pattern":"*/*","script":"oa-s-dispatch"}`,
+        );
+        expect(apply.out, `apply ${label}`).toContain(
+          "applied and read back: matches the expected set",
+        );
+        clean(apply);
+      }
+
+      const refusalCases: Array<[string, Record<string, unknown>]> = [
+        [
+          "mixed [1551, 9109]",
+          {
+            success: false,
+            errors: [
+              { code: 1551, message: "Resource not found." },
+              { code: 9109, message: "Invalid access token" },
+            ],
+          },
+        ],
+        [
+          "mixed [1406, 1551]",
+          {
+            success: false,
+            errors: [
+              { code: 1406, message: "Custom Hostnames not enabled" },
+              { code: 1551, message: "Resource not found." },
+            ],
+          },
+        ],
+        [
+          "mixed [1436, 10000]",
+          {
+            success: false,
+            errors: [
+              { code: 1436, message: "Not found" },
+              { code: 10000, message: "Authentication error" },
+            ],
+          },
+        ],
+        ["empty errors []", { success: false, errors: [] }],
+        [
+          "scalar + null [1551, null]",
+          { success: false, errors: [1551, null] },
+        ],
+        [
+          "object + null [{code:1551}, null]",
+          { success: false, errors: [{ code: 1551 }, null] },
+        ],
+        [
+          "object + string [{code:1551}, 'x']",
+          { success: false, errors: [{ code: 1551 }, "x"] },
+        ],
+        [
+          "missing code [{code:1551}, {message:'missing code'}]",
+          {
+            success: false,
+            errors: [{ code: 1551 }, { message: "missing code" }],
+          },
+        ],
+        ["non-array errors: null", { success: false, errors: null }],
+      ];
+
+      for (const [label, payload] of refusalCases) {
+        for (const mode of ["plan", "apply"] as const) {
+          const refused = setup(
+            {
+              ...STG_BASE,
+              [`fallback-origin-err-${APPZ}.json`]: JSON.stringify(payload),
+            },
+            STG_WORKERS,
+          ).run(mode, "staging", { CUSTOM_DOMAINS_DEPLOY: "on" });
+          expect(refused.code, `${mode} ${label}`).toBe(1);
+          expect(refused.err, `${mode} ${label}`).toContain(
+            "read fallback_origin on open-artifacts-staging.app failed",
+          );
+          expect(refused.writes, `${mode} ${label}`).toEqual([]);
+          clean(refused);
+        }
+      }
     });
 
     it("refuses a different fallback DNS record or different fallback_origin before any write", () => {
