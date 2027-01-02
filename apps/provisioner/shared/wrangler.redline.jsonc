@@ -26,6 +26,10 @@
           "binding": "TENANT_CONFIG",
           "service": "oa-s-provisioner",
           "entrypoint": "RedlineWakeConfig"
+        },
+        {
+          "binding": "BROKER",
+          "service": "oa-s-auth-broker"
         }
       ],
       "r2_buckets": [

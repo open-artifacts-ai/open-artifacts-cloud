@@ -28,6 +28,14 @@ if [ -n "$cfg_ai_gateway_id" ] && [ "$cfg_ai_gateway_id" != "oa-$env" ]; then
   echo "Invalid AI_GATEWAY_ID in $cfg for $env" >&2
   exit 2
 fi
+jq -e --arg env "$env" --arg broker "oa-$P-auth-broker" '
+  [(.env[$env].services // [])[] | select(.binding == "BROKER")] as $b |
+  ((.services // []) == []) and
+  ($b | length == 1) and
+  ($b[0].service == $broker) and
+  ($b[0].entrypoint == null) and
+  ($b[0].environment == null)
+' "$cfg" >/dev/null 2>&1 || { echo "Invalid BROKER binding in $cfg for $env" >&2; exit 2; }
 case "$2" in
   --probe|--release|--bootstrap)
     [ "${DEPLOY_ENVIRONMENT:-}" = "hosted-$env-deploy" ] || { echo "Requires hosted-$env-deploy" >&2; exit 2; }
@@ -53,10 +61,15 @@ probe() {
     return 1
   fi
   [ "$code" = 200 ] || return 1
-  jq -e --arg bucket "oa-$P-shared-files" --arg service "oa-$P-provisioner" --arg script "oa-$P-shared-app" --arg mode "$mode" --arg recall "$cfg_recall_index" --arg gateway "$cfg_ai_gateway_id" '.success == true and
+  jq -e --arg bucket "oa-$P-shared-files" --arg service "oa-$P-provisioner" --arg broker "oa-$P-auth-broker" --arg script "oa-$P-shared-app" --arg mode "$mode" --arg recall "$cfg_recall_index" --arg gateway "$cfg_ai_gateway_id" '
+    ([(.result.bindings // [])[] | select(.name=="BROKER")]) as $broker_bindings |
+    .success == true and
     (.result.bindings | any(.name=="FILES" and .bucket_name==$bucket)) and
     (.result.bindings | any(.name=="TENANT_CONFIG" and .service==$service and .entrypoint=="WorkspaceWakeConfig")) and
     (.result.bindings | any(.name=="WORKSPACE_DB" and .class_name=="WorkspaceDbDO")) and
+    ($broker_bindings |
+      (if $mode == "post" then length == 1 else length <= 1 end) and
+      all(.type == "service" and .service == $broker and .entrypoint == null and (.environment == null or .environment == "production"))) and
     ($mode != "post" or (
       ([.result.bindings[] | select(.name=="ASSISTANT_AGENT")] |
         length == 1 and .[0].type == "durable_object_namespace" and

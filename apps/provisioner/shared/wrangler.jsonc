@@ -24,7 +24,8 @@
           "binding": "TENANT_CONFIG",
           "service": "oa-s-provisioner",
           "entrypoint": "WorkspaceWakeConfig"
-        }
+        },
+        { "binding": "BROKER", "service": "oa-s-auth-broker" }
       ],
       "r2_buckets": [
         { "binding": "FILES", "bucket_name": "oa-s-shared-files" }
@@ -128,7 +129,8 @@
           "binding": "TENANT_CONFIG",
           "service": "oa-p-provisioner",
           "entrypoint": "WorkspaceWakeConfig"
-        }
+        },
+        { "binding": "BROKER", "service": "oa-p-auth-broker" }
       ],
       "r2_buckets": [
         { "binding": "FILES", "bucket_name": "oa-p-shared-files" }

@@ -32,6 +32,11 @@ const parsedCfg = JSON.parse(readFileSync(join(root, config), "utf8"));
 const fullBindings = [
   ...coreBindings,
   {
+    name: "BROKER",
+    type: "service",
+    service: "oa-s-auth-broker",
+  },
+  {
     name: "LIBRARY_BENCH_INDEX",
     type: "vectorize",
     index_name: "oa-s-library-bench-bge-384",
@@ -105,12 +110,20 @@ function run(
 
 describe("the isolated red-line Worker's release", () => {
   it("probes read-only, bundles without deploying, then deploys the exact tag (both bootstrap subset and full bindings)", () => {
-    const preRolloutFullBindings = fullBindings.filter(
+    const preRolloutWithoutGateway = fullBindings.filter(
       (b) => b.name !== "AI_GATEWAY_ID",
+    );
+    const preRolloutWithoutBroker = fullBindings.filter(
+      (b) => b.name !== "BROKER",
+    );
+    const preRolloutWithoutGatewayOrBroker = fullBindings.filter(
+      (b) => b.name !== "AI_GATEWAY_ID" && b.name !== "BROKER",
     );
     for (const live of [
       coreBindings,
-      preRolloutFullBindings,
+      preRolloutWithoutGateway,
+      preRolloutWithoutBroker,
+      preRolloutWithoutGatewayOrBroker,
       fullBindings,
       fullBindings.map((b) =>
         b.type === "service" ? { ...b, environment: "production" } : b,
@@ -288,6 +301,41 @@ describe("the isolated red-line Worker's release", () => {
       { name: "SHARED_APP", type: "service", service: "oa-s-shared-app" },
     ],
     [
+      "BROKER points at prod auth-broker",
+      { name: "BROKER", type: "service", service: "oa-p-auth-broker" },
+    ],
+    [
+      "BROKER has unexpected entrypoint",
+      {
+        name: "BROKER",
+        type: "service",
+        service: "oa-s-auth-broker",
+        entrypoint: "BrokerGate",
+      },
+    ],
+    [
+      "BROKER has empty entrypoint",
+      {
+        name: "BROKER",
+        type: "service",
+        service: "oa-s-auth-broker",
+        entrypoint: "",
+      },
+    ],
+    [
+      "BROKER has non-default environment",
+      {
+        name: "BROKER",
+        type: "service",
+        service: "oa-s-auth-broker",
+        environment: "prod",
+      },
+    ],
+    [
+      "BROKER wrong type",
+      { name: "BROKER", type: "plain_text", text: "oa-s-auth-broker" },
+    ],
+    [
       "wrong ratelimit namespace",
       { name: "RL_ANON", type: "ratelimit", namespace_id: "900101" },
     ],
@@ -342,6 +390,53 @@ describe("the isolated red-line Worker's release", () => {
       "TENANT_CONFIG service has environment",
       (c: ReturnType<typeof cloneCfg>) => {
         c.env.staging.services[0].environment = "production";
+      },
+    ],
+    [
+      "BROKER service missing",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.services = c.env.staging.services.filter(
+          (s: { binding: string }) => s.binding !== "BROKER",
+        );
+      },
+    ],
+    [
+      "BROKER points at prod auth-broker",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.services.find(
+          (s: { binding: string }) => s.binding === "BROKER",
+        ).service = "oa-p-auth-broker";
+      },
+    ],
+    [
+      "BROKER has entrypoint",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.services.find(
+          (s: { binding: string }) => s.binding === "BROKER",
+        ).entrypoint = "BrokerGate";
+      },
+    ],
+    [
+      "BROKER has environment",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.services.find(
+          (s: { binding: string }) => s.binding === "BROKER",
+        ).environment = "production";
+      },
+    ],
+    [
+      "extra staging service",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.env.staging.services.push({
+          binding: "SHARED_APP",
+          service: "oa-s-shared-app",
+        });
+      },
+    ],
+    [
+      "top-level services present",
+      (c: ReturnType<typeof cloneCfg>) => {
+        c.services = [{ binding: "BROKER", service: "oa-s-auth-broker" }];
       },
     ],
     [
@@ -488,6 +583,23 @@ describe("the isolated red-line Worker's release", () => {
       expect(r.code).not.toBe(0);
       expect(r.err).toContain("Unexpected staging account");
       expect(r.log).toEqual([]);
+      expect(r.deploys).toEqual([]);
+    }
+  });
+
+  it("refuses live bindings that drop TENANT_CONFIG even when BROKER is present", () => {
+    const onlyBroker = [
+      ...coreBindings.filter((b) => b.name !== "TENANT_CONFIG"),
+      {
+        name: "BROKER",
+        type: "service",
+        service: "oa-s-auth-broker",
+      },
+    ];
+    for (const mode of ["--probe", "--release"]) {
+      const r = run(mode, { SETTINGS: ok({ bindings: onlyBroker }) });
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain("wrong bindings");
       expect(r.deploys).toEqual([]);
     }
   });
