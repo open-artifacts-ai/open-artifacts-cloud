@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   appHostFor,
   bundleSha256,
@@ -101,6 +102,18 @@ export const PROD_CLEAN_RECENT_RELEASES = 5;
  * verification of every historical release every 24 hours.
  */
 export const PROD_CLEAN_SAMPLE_SHARDS = 24;
+
+/**
+ * Stable UTC hour shard (`0..PROD_CLEAN_SAMPLE_SHARDS - 1`) derived solely
+ * from `version` so publishing a new release mid-day never shifts older
+ * versions across hours.
+ */
+export function releaseSampleShard(version: string): number {
+  return (
+    createHash("sha256").update(version).digest().readUInt32BE(0) %
+    PROD_CLEAN_SAMPLE_SHARDS
+  );
+}
 
 /**
  * Per-case vitest timeout for the full `guard > prod is clean` case in
@@ -1057,7 +1070,7 @@ async function scan(
       const older = sorted.slice(PROD_CLEAN_RECENT_RELEASES);
       const utcHour = new Date((o.now ?? Date.now)()).getUTCHours();
       const sampledOlder = older.filter(
-        (_, idx) => idx % PROD_CLEAN_SAMPLE_SHARDS === utcHour,
+        (version) => releaseSampleShard(version) === utcHour,
       );
       const toVerify = [...recent, ...sampledOlder];
       for (const v of toVerify) checkedReleases.add(v);

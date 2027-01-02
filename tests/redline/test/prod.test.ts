@@ -33,6 +33,7 @@ import {
   PROD_CLEAN_SAMPLE_SHARDS,
   ProdDirty,
   prodClean,
+  releaseSampleShard,
   retryAfterMs,
 } from "../src/prod.ts";
 import {
@@ -2912,9 +2913,17 @@ describe("prodClean releaseCheck: sampled (cloud #1204)", () => {
     ),
   ];
 
-  it("exports expected sampling constants (5 recent, 24 hourly shards)", () => {
+  it("exports expected sampling constants (5 recent, 24 hourly shards) and stable per-version shards", () => {
     expect(PROD_CLEAN_RECENT_RELEASES).toBe(5);
     expect(PROD_CLEAN_SAMPLE_SHARDS).toBe(24);
+    for (let i = 0; i < 40; i++) {
+      const v = `1.0.${i}`;
+      const shard = releaseSampleShard(v);
+      expect(Number.isInteger(shard)).toBe(true);
+      expect(shard).toBeGreaterThanOrEqual(0);
+      expect(shard).toBeLessThan(PROD_CLEAN_SAMPLE_SHARDS);
+      expect(releaseSampleShard(v)).toBe(shard);
+    }
   });
 
   it("empty bucket passes with 0 releases; missing bucket fails bucket_missing", async () => {
@@ -2983,9 +2992,8 @@ describe("prodClean releaseCheck: sampled (cloud #1204)", () => {
   it("always verifies the newest 5 releases every hour and covers 100% of 35 historical releases across 24 UTC hours with bounded R2 GETs", async () => {
     const TOTAL = 35;
     const newestFive = ["1.0.34", "1.0.33", "1.0.32", "1.0.31", "1.0.30"];
-    const olderExpected = new Set(
-      Array.from({ length: TOTAL - 5 }, (_, i) => `1.0.${i}`),
-    );
+    const olderList = Array.from({ length: TOTAL - 5 }, (_, i) => `1.0.${i}`);
+    const olderExpected = new Set(olderList);
     const olderVerifiedAcrossDay = new Set<string>();
     const olderCounts = new Map<string, number>();
 
@@ -3002,10 +3010,15 @@ describe("prodClean releaseCheck: sampled (cloud #1204)", () => {
       for (const v of newestFive) {
         expect(checked, `hour ${hour} missing recent ${v}`).toContain(v);
       }
-      // Bounded R2 GET count per hour: newest 5 + ceil(30 / 24) = 1 or 2 older.
-      const olderThisHour = checked.filter((v) => !newestFive.includes(v));
-      expect(olderThisHour.length).toBeGreaterThanOrEqual(1);
-      expect(olderThisHour.length).toBeLessThanOrEqual(2);
+      // Older slice matches stable per-version shard and stays tightly bounded.
+      const expectedOlderThisHour = olderList
+        .filter((v) => releaseSampleShard(v) === hour)
+        .sort();
+      const olderThisHour = checked
+        .filter((v) => !newestFive.includes(v))
+        .sort();
+      expect(olderThisHour).toEqual(expectedOlderThisHour);
+      expect(checked.length).toBeLessThan(TOTAL);
       expect(r).toEqual({
         level: "pass",
         releases: checked.length,
@@ -3025,12 +3038,31 @@ describe("prodClean releaseCheck: sampled (cloud #1204)", () => {
     }
   });
 
+  it("publishing a new release mid-day never breaks 24-hour coverage of any version", async () => {
+    const verifiedAcrossDay = new Set<string>();
+    for (let hour = 0; hour < PROD_CLEAN_SAMPLE_SHARDS; hour++) {
+      const w = sampledWorld(hour < 12 ? 35 : 36);
+      const r = await checkSampled(w, hour);
+      expect(r.level).toBe("pass");
+      for (const v of moduleVersionsRead(w)) {
+        verifiedAcrossDay.add(v);
+      }
+    }
+    const all36 = new Set(Array.from({ length: 36 }, (_, i) => `1.0.${i}`));
+    expect(verifiedAcrossDay).toEqual(all36);
+  });
+
   it("full-verifies any live prod install's older version even outside newest 5 and outside the current hour slice", async () => {
     // 35 versions (1.0.0..1.0.34). Newest 5 = 1.0.34..1.0.30.
-    // Older sorted newest-first: idx 0 = 1.0.29, ..., idx 14 = 1.0.15, ..., idx 29 = 1.0.0.
-    // At utcHour = 0, sampledOlder = idx 0 (1.0.29) and idx 24 (1.0.5).
-    // 1.0.15 (idx 14) is NOT in newest 5 and NOT in hour 0 slice.
+    // Pick an hour guaranteed NOT equal to releaseSampleShard(OLD_LIVE).
     const OLD_LIVE = "1.0.15";
+    const TEST_HOUR =
+      (releaseSampleShard(OLD_LIVE) + 1) % PROD_CLEAN_SAMPLE_SHARDS;
+    const olderInTestHour = Array.from(
+      { length: 30 },
+      (_, i) => `1.0.${i}`,
+    ).filter((v) => releaseSampleShard(v) === TEST_HOUR);
+    const BASE_COUNT = PROD_CLEAN_RECENT_RELEASES + olderInTestHour.length;
 
     // Case 1: Dedicated live install running 1.0.15 -> clean passes & verifies 1.0.15 modules.
     const wDed = sampledWorld(35);
@@ -3049,13 +3081,16 @@ describe("prodClean releaseCheck: sampled (cloud #1204)", () => {
     ];
     wDed.dedicatedBindings = dedicatedBindingsFor();
     wDed.healthz = { ok: true, installId: ID, version: OLD_LIVE };
-    const rDed = await checkSampled(wDed, 0);
+    const rDed = await checkSampled(wDed, TEST_HOUR);
     const checkedDed = moduleVersionsRead(wDed);
     expect(checkedDed).toContain(OLD_LIVE);
-    // 5 recent + 2 hour-0 older + 1 extra live older = 8.
-    expect(rDed).toEqual({ level: "pass", releases: 8, installs: 1 });
+    expect(rDed).toEqual({
+      level: "pass",
+      releases: BASE_COUNT + 1,
+      installs: 1,
+    });
 
-    // Case 2: Tampered/hook-SQL release on 1.0.15 is caught immediately on hour 0!
+    // Case 2: Tampered/hook-SQL release on 1.0.15 is caught immediately on TEST_HOUR!
     const wDedDirty = sampledWorld(35);
     publish(wDedDirty, {
       version: OLD_LIVE,
@@ -3065,7 +3100,9 @@ describe("prodClean releaseCheck: sampled (cloud #1204)", () => {
     wDedDirty.installs = wDed.installs;
     wDedDirty.dedicatedBindings = dedicatedBindingsFor();
     wDedDirty.healthz = { ok: true, installId: ID, version: OLD_LIVE };
-    expect(await failCode(checkSampled(wDedDirty, 0))).toBe("release_dirty");
+    expect(await failCode(checkSampled(wDedDirty, TEST_HOUR))).toBe(
+      "release_dirty",
+    );
 
     // Case 3: Shared live install (oa-p-shared-app tagged v1.0.15) -> verifies 1.0.15 modules.
     const wShared = sampledWorld(35);
@@ -3085,25 +3122,37 @@ describe("prodClean releaseCheck: sampled (cloud #1204)", () => {
     wShared.appTag = `v${OLD_LIVE}`;
     wShared.platformTag = `v${OLD_LIVE}`;
     wShared.healthz = { ok: true, installId: ID, version: OLD_LIVE };
-    const rShared = await checkSampled(wShared, 0);
+    const rShared = await checkSampled(wShared, TEST_HOUR);
     expect(moduleVersionsRead(wShared)).toContain(OLD_LIVE);
-    expect(rShared).toEqual({ level: "pass", releases: 8, installs: 1 });
+    expect(rShared).toEqual({
+      level: "pass",
+      releases: BASE_COUNT + 1,
+      installs: 1,
+    });
 
     // Case 4: Legacy install reporting version on /healthz -> verifies 1.0.15 modules.
     const wLegacy = sampledWorld(35);
     wLegacy.healthz = { ok: true, installId: ID, version: OLD_LIVE };
-    const rLegacy = await checkSampled(wLegacy, 0);
+    const rLegacy = await checkSampled(wLegacy, TEST_HOUR);
     expect(moduleVersionsRead(wLegacy)).toContain(OLD_LIVE);
-    expect(rLegacy).toEqual({ level: "pass", releases: 8, installs: 1 });
+    expect(rLegacy).toEqual({
+      level: "pass",
+      releases: BASE_COUNT + 1,
+      installs: 1,
+    });
 
     // Case 5: Live install running a version ALREADY in newest 5 is not double-checked.
     const wRecent = sampledWorld(35);
     wRecent.healthz = { ok: true, installId: ID, version: "1.0.34" };
-    const rRecent = await checkSampled(wRecent, 0);
+    const rRecent = await checkSampled(wRecent, TEST_HOUR);
     expect(
       moduleVersionsRead(wRecent).filter((v) => v === "1.0.34"),
     ).toHaveLength(1);
-    expect(rRecent).toEqual({ level: "pass", releases: 7, installs: 1 });
+    expect(rRecent).toEqual({
+      level: "pass",
+      releases: BASE_COUNT,
+      installs: 1,
+    });
   });
 
   it("default releaseCheck (undefined / 'all') still full-verifies every release unchanged", async () => {

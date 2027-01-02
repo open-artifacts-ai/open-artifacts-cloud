@@ -229,51 +229,201 @@ async function report(
   }
 }
 
-function stripControlChars(s: string): string {
-  let out = "";
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    out += c < 0x20 || c === 0x7f ? " " : s[i];
+const INSTALL_ID_RE = /^i[a-z0-9]{11}$/;
+const VERSION_UUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+const INFRA_REASON_MAP: ReadonlyMap<string, string> = new Map([
+  ["timeout", "timeout"],
+  ["ETIMEDOUT", "timeout"],
+  ["UND_ERR_CONNECT_TIMEOUT", "timeout"],
+  ["UND_ERR_HEADERS_TIMEOUT", "timeout"],
+  ["UND_ERR_BODY_TIMEOUT", "timeout"],
+  ["TimeoutError", "timeout"],
+  ["aborted", "aborted"],
+  ["AbortError", "aborted"],
+  ["ECONNRESET", "reset"],
+  ["reset", "reset"],
+  ["ECONNREFUSED", "refused"],
+  ["refused", "refused"],
+  ["ENOTFOUND", "dns"],
+  ["EAI_AGAIN", "dns"],
+  ["dns", "dns"],
+  ["EPIPE", "closed"],
+  ["UND_ERR_CLOSED", "closed"],
+  ["closed", "closed"],
+  ["UND_ERR_SOCKET", "network"],
+  ["UND_ERR_CONNECT", "network"],
+  ["EHOSTUNREACH", "network"],
+  ["ENETUNREACH", "network"],
+  ["TypeError", "network"],
+  ["network", "network"],
+  ["tls", "tls"],
+]);
+
+const INFRA_429_RETRIES_RE =
+  /^prodClean Cloudflare API answered 429 \(rate limited\) after (\d{1,2}) retr(?:y|ies)$/;
+const INFRA_429_TIMEOUT_RE =
+  /^prodClean Cloudflare API answered 429 \(rate limited\) and the read's time ran out while waiting$/;
+const INFRA_NO_RESPONSE_RE =
+  /^prodClean ([A-Za-z0-9_./ -]{1,80}) got no response \(([A-Za-z0-9_]{1,40})\)$/;
+const INFRA_NO_RESPONSE_TWICE_RE =
+  /^prodClean ([A-Za-z0-9_./ -]{1,80}) got no response twice \(([A-Za-z0-9_]{1,40}), then ([A-Za-z0-9_]{1,40})\)$/;
+const INFRA_CF_NO_RESPONSE_RE =
+  /^prodClean Cloudflare (?:GET|HEAD|POST|PUT|DELETE|PATCH) got no response after its tries \(([^()]{1,60})\)$/;
+
+function mapInfraStep(rawStep: string): string | undefined {
+  const step = rawStep.trim();
+  const lower = step.toLowerCase();
+  if (lower === "inventory") return "inventory";
+  if (lower === "healthz" || lower === "/healthz") return "healthz";
+  if (lower === "settings") return "settings";
+  if (lower === "r2") return "r2";
+  if (lower === "cloudflare api") return "Cloudflare API";
+  if (step.endsWith(" /healthz")) {
+    const id = step.slice(0, -" /healthz".length);
+    if (INSTALL_ID_RE.test(id)) return "healthz";
   }
-  return out;
+  if (step.endsWith(" settings")) {
+    const target = step.slice(0, -" settings".length);
+    if (
+      target === "oa-p-shared-app" ||
+      target === "oa-p-dispatch" ||
+      INSTALL_ID_RE.test(target)
+    )
+      return "settings";
+  }
+  if (
+    step === "oa-p-shared-app deployments" ||
+    step === "oa-p-scheduler deployments"
+  )
+    return "deployments";
+  for (const prefix of [
+    "oa-p-shared-app versions/",
+    "oa-p-scheduler versions/",
+  ]) {
+    if (
+      step.startsWith(prefix) &&
+      VERSION_UUID_RE.test(step.slice(prefix.length))
+    )
+      return "versions";
+  }
+  return undefined;
 }
 
 /**
- * Sanitizes an error detail before storing in private `prodclean_reports.detail`:
- * collapses control chars/newlines and strips URLs, query strings, emails,
- * JWTs, bearer/secret tokens, and 32-hex Cloudflare account IDs.
+ * Maps known `prodClean` `InfraError` shapes onto fixed, allowlisted static
+ * templates for private `prodclean_reports.detail`. Any unrecognized message
+ * falls back to opaque `"InfraError"` so arbitrary fragments can never leak.
  */
-export function redactDetail(raw: string): string {
-  return stripControlChars(raw)
-    .replace(/https?:\/\/\S+/gi, "[url]")
-    .replace(/\?[A-Za-z0-9_%&=.,;:+/-]+/g, "?[redacted]")
-    .replace(/\bbearer\s+\S+/gi, "Bearer [redacted]")
-    .replace(
-      /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g,
-      "[token]",
-    )
-    .replace(
-      /\b(?:token|secret|password|authorization|cookie|api[-_]?key)\s*[:=]\s*\S+/gi,
-      "[redacted]",
-    )
-    .replace(/[^\s@<>"'(),;:]+@[^\s@<>"'(),;:]+\.[^\s@<>"'(),;:]+/g, "[email]")
-    .replace(/\b[0-9a-f]{32,}\b/gi, "[id]")
-    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, "[token]")
-    .replace(/\s+/g, " ")
-    .trim();
+export function formatInfraDetail(e: InfraError): string {
+  const msg = e.message.replace(/^infra:\s*/i, "");
+  const m429 = INFRA_429_RETRIES_RE.exec(msg);
+  if (m429) {
+    const n = m429[1] as string;
+    return `InfraError: Cloudflare API 429 rate limited after ${n} ${n === "1" ? "retry" : "retries"}`;
+  }
+  if (INFRA_429_TIMEOUT_RE.test(msg)) {
+    return "InfraError: Cloudflare API 429 wait timed out";
+  }
+  const mOnce = INFRA_NO_RESPONSE_RE.exec(msg);
+  if (mOnce) {
+    const step = mapInfraStep(mOnce[1] as string);
+    const why = INFRA_REASON_MAP.get(mOnce[2] as string);
+    if (step && why) return `InfraError: ${step} no response (${why})`;
+    return "InfraError";
+  }
+  const mTwice = INFRA_NO_RESPONSE_TWICE_RE.exec(msg);
+  if (mTwice) {
+    const step = mapInfraStep(mTwice[1] as string);
+    const first = INFRA_REASON_MAP.get(mTwice[2] as string);
+    const second = INFRA_REASON_MAP.get(mTwice[3] as string);
+    if (step && first && second) {
+      return `InfraError: ${step} no response twice (${first}, then ${second})`;
+    }
+    return "InfraError";
+  }
+  const mCf = INFRA_CF_NO_RESPONSE_RE.exec(msg);
+  if (mCf) {
+    const rawWhy = (mCf[1] as string).replace(/^network:\s*/i, "").trim();
+    const why = INFRA_REASON_MAP.get(rawWhy);
+    if (why) return `InfraError: Cloudflare API no response (${why})`;
+    return "InfraError";
+  }
+  return "InfraError";
+}
+
+const CF_TIMEOUT_TOKENS = new Set([
+  "TimeoutError",
+  "AbortError",
+  "ETIMEDOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+const CF_NETWORK_TOKENS = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT",
+  "UND_ERR_CLOSED",
+  "TypeError",
+]);
+
+const CF_TIMEOUT_RE =
+  /\b(?:TimeoutError|AbortError|ETIMEDOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_CONNECT_TIMEOUT)\b|timed?\s*out/i;
+const CF_NETWORK_RE =
+  /\b(?:ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR_SOCKET|UND_ERR_CONNECT|UND_ERR_CLOSED|TypeError)\b|\bfetch failed\b/i;
+
+/**
+ * Formats a `CfError` for private `prodclean_reports.detail`: preserves real
+ * HTTP statuses without raw Cloudflare messages/paths, and classifies status-0
+ * transport failures into fixed allowlisted categories.
+ */
+export function formatCfDetail(e: CfError): string {
+  if (Number.isInteger(e.status) && e.status > 0) {
+    return `CfError: HTTP ${e.status}`;
+  }
+  let isTimeout = false;
+  let isNetwork = false;
+  const checkText = (s: unknown) => {
+    if (typeof s !== "string" || s === "") return;
+    if (CF_TIMEOUT_TOKENS.has(s) || CF_TIMEOUT_RE.test(s)) isTimeout = true;
+    else if (CF_NETWORK_TOKENS.has(s) || CF_NETWORK_RE.test(s))
+      isNetwork = true;
+  };
+  checkText(e.cfMessage);
+  const seen = new Set<unknown>();
+  let cur: unknown = e.cause;
+  for (let depth = 0; cur && typeof cur === "object" && depth < 5; depth++) {
+    if (seen.has(cur)) break;
+    seen.add(cur);
+    const rec = cur as {
+      name?: unknown;
+      code?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    checkText(rec.name);
+    checkText(rec.code);
+    checkText(rec.message);
+    cur = rec.cause;
+  }
+  if (isTimeout) return "CfError: timeout";
+  if (isNetwork) return "CfError: network error";
+  return "CfError: transport error";
 }
 
 export function asFail(e: unknown): Fail {
   if (e instanceof Fail) return e;
   if (e instanceof ProdDirty) return new Fail(e.code, e.message, e.installId);
-  if (e instanceof InfraError) {
-    const msg = redactDetail(e.message.replace(/^infra:\s*/i, ""));
-    return new Fail("error", msg ? `InfraError: ${msg}` : "InfraError");
-  }
-  if (e instanceof CfError) {
-    const status = Number.isFinite(e.status) ? e.status : 0;
-    return new Fail("error", `CfError: HTTP ${status}`);
-  }
+  if (e instanceof InfraError) return new Fail("error", formatInfraDetail(e));
+  if (e instanceof CfError) return new Fail("error", formatCfDetail(e));
   return new Fail("error", e instanceof Error ? e.name : "unknown");
 }
 

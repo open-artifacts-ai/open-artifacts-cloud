@@ -13,10 +13,12 @@ import {
 } from "@oa/provision";
 import { afterEach, describe, expect, it } from "vitest";
 import { InfraError } from "../../../tests/redline/src/fetch-timeout.ts";
+import { releaseSampleShard } from "../../../tests/redline/src/prod.ts";
 import {
   asFail,
+  formatCfDetail,
+  formatInfraDetail,
   REDLINE_TOKEN_WARN_MS,
-  redactDetail,
   run,
   SCHEDULER_STALE_MS,
 } from "../scripts/prodclean-monitor.ts";
@@ -70,7 +72,7 @@ interface World {
   healthz: Record<string, unknown>;
   tokens: Record<string, { status: string; expires_on?: string } | number>;
   report: number;
-  r2Throws?: boolean;
+  r2Throws?: boolean | (() => Error);
   r2RateLimited?: boolean;
   installsThrows?: () => Error;
   objects?: Map<string, Uint8Array>;
@@ -133,7 +135,11 @@ function fake(w: World) {
       }
       const r2Base = `/client/v4/accounts/${ACCT}/r2/buckets/${BUCKET}/objects`;
       if (p === r2Base) {
-        if (w.r2Throws) throw new TypeError("fetch failed");
+        if (w.r2Throws) {
+          throw typeof w.r2Throws === "function"
+            ? w.r2Throws()
+            : new TypeError("fetch failed");
+        }
         if (w.r2RateLimited)
           return new Response("{}", {
             status: 429,
@@ -419,17 +425,36 @@ describe("prodclean-monitor", () => {
     expect((await monitor(w)).line).toBe("prod-clean: fail (install_dirty)");
   });
 
-  it("an unexpected error -> error", async () => {
+  it("an unexpected error -> error (status-0 CfError mapped to fixed category, never HTTP 0)", async () => {
     const r = await monitor({ ...world(), r2Throws: true });
     expect(r.line).toBe("prod-clean: fail (error)");
     expect(r.posted[0]).toMatchObject({
       ok: false,
       code: "error",
-      detail: "CfError: HTTP 0",
+      detail: "CfError: network error",
     });
   });
 
-  it("InfraError preserves redacted actionable detail in POST /prodclean while stdout stays strictly prod-clean: fail (error)", async () => {
+  it("R2 list TimeoutError reports CfError: timeout (never HTTP 0) while stdout stays strictly prod-clean: fail (error)", async () => {
+    const r = await monitor({
+      ...world(),
+      r2Throws: () =>
+        new DOMException(
+          "The operation was aborted due to timeout at /secret/path",
+          "TimeoutError",
+        ),
+    });
+    expect(r).toMatchObject({ code: 1, line: "prod-clean: fail (error)" });
+    expect(r.posted).toEqual([
+      {
+        ok: false,
+        code: "error",
+        detail: "CfError: timeout",
+      },
+    ]);
+  });
+
+  it("InfraError maps known monitor causes to fixed allowlisted templates while stdout stays strictly prod-clean: fail (error)", async () => {
     // 1. Real prodClean InfraError on double ECONNRESET reading /installs
     const wNet = world();
     wNet.installsThrows = () =>
@@ -440,12 +465,11 @@ describe("prodclean-monitor", () => {
       {
         ok: false,
         code: "error",
-        detail:
-          "InfraError: prodClean inventory got no response twice (ECONNRESET, then ECONNRESET)",
+        detail: "InfraError: inventory no response twice (reset, then reset)",
       },
     ]);
 
-    // 2. Real Cloudflare 429 rate-limit InfraError with detail preserved in report only
+    // 2. Real Cloudflare 429 rate-limit InfraError with fixed template in report only
     const w429 = world();
     w429.r2RateLimited = true;
     const r429 = await monitor(w429, baseEnv(), NOW, {
@@ -456,62 +480,144 @@ describe("prodclean-monitor", () => {
       {
         ok: false,
         code: "error",
-        detail:
-          "InfraError: prodClean Cloudflare API answered 429 (rate limited) after 3 retries",
+        detail: "InfraError: Cloudflare API 429 rate limited after 3 retries",
       },
     ]);
   });
 
-  it("asFail & redactDetail sanitize URLs, 32-hex IDs, query strings, tokens, emails, and newlines while handling CfError and opaque errors", () => {
-    // Legible actionable causes remain intact.
+  it("asFail / formatInfraDetail / formatCfDetail enforce strict fixed-template allowlists with opaque fallback", () => {
+    // Known actionable InfraError shapes emit exact fixed templates (no raw paths/install IDs).
     expect(
       asFail(
         new InfraError(
           "prodClean Cloudflare API answered 429 (rate limited) after 3 retries",
         ),
       ).message,
-    ).toBe(
-      "InfraError: prodClean Cloudflare API answered 429 (rate limited) after 3 retries",
-    );
+    ).toBe("InfraError: Cloudflare API 429 rate limited after 3 retries");
+    expect(
+      formatInfraDetail(
+        new InfraError(
+          "prodClean Cloudflare API answered 429 (rate limited) after 1 retry",
+        ),
+      ),
+    ).toBe("InfraError: Cloudflare API 429 rate limited after 1 retry");
+    expect(
+      asFail(
+        new InfraError(
+          "prodClean Cloudflare API answered 429 (rate limited) and the read's time ran out while waiting",
+        ),
+      ).message,
+    ).toBe("InfraError: Cloudflare API 429 wait timed out");
     expect(
       asFail(new InfraError("prodClean inventory got no response (timeout)"))
         .message,
-    ).toBe("InfraError: prodClean inventory got no response (timeout)");
-
-    // Sensitive tokens, URLs, account IDs, query strings, emails, and newlines are scrubbed.
-    const dirty = new InfraError(
-      `GET https://api.cloudflare.com/client/v4/accounts/${ACCT}/r2?secret=1\n` +
-        `acct ${ACCT} /path?token=xyz&a=1 Bearer my-secret-token ` +
-        `jwt ${JWT} api_key=abc123 user@example.com`,
-    );
-    const redacted = asFail(dirty).message;
-    expect(redacted.startsWith("InfraError: ")).toBe(true);
-    expect(redacted.length).toBeLessThanOrEqual(200);
-    expect(redacted).not.toContain("\n");
-    expect(redacted).not.toContain("https://");
-    expect(redacted).not.toContain(ACCT);
-    expect(redacted).not.toContain("my-secret-token");
-    expect(redacted).not.toContain(JWT);
-    expect(redacted).not.toContain("secret=1");
-    expect(redacted).not.toContain("token=xyz");
-    expect(redacted).not.toContain("abc123");
-    expect(redacted).not.toContain("user@example.com");
-    expect(redactDetail("line1\r\n\tline2\u0007")).toBe("line1 line2");
-    expect(redactDetail(`id=${ACCT} url=https://x.test/a?b=1`)).toBe(
-      "id=[id] url=[url]",
-    );
-
-    // Bounded to 200 characters.
+    ).toBe("InfraError: inventory no response (timeout)");
     expect(
-      asFail(new InfraError(`timeout ${"a ".repeat(150)}`)).message.length,
-    ).toBe(200);
+      asFail(
+        new InfraError(
+          `prodClean ${ID} /healthz got no response twice (timeout, then ECONNRESET)`,
+        ),
+      ).message,
+    ).toBe("InfraError: healthz no response twice (timeout, then reset)");
+    expect(
+      asFail(
+        new InfraError(
+          `prodClean ${ID} settings got no response (UND_ERR_CONNECT_TIMEOUT)`,
+        ),
+      ).message,
+    ).toBe("InfraError: settings no response (timeout)");
+    expect(
+      asFail(
+        new InfraError(
+          "prodClean oa-p-shared-app deployments got no response (ENOTFOUND)",
+        ),
+      ).message,
+    ).toBe("InfraError: deployments no response (dns)");
+    expect(
+      asFail(
+        new InfraError(
+          "prodClean oa-p-scheduler versions/01234567-89ab-cdef-0123-456789abcdef got no response (ECONNREFUSED)",
+        ),
+      ).message,
+    ).toBe("InfraError: versions no response (refused)");
+    expect(
+      asFail(
+        new InfraError(
+          "prodClean Cloudflare GET got no response after its tries (network: TimeoutError)",
+        ),
+      ).message,
+    ).toBe("InfraError: Cloudflare API no response (timeout)");
 
-    // CfError never leaks raw Cloudflare message body.
-    const cf = asFail(
+    // Arbitrary or sensitive InfraError messages ALWAYS fall back to opaque "InfraError".
+    const sensitiveCases = [
+      'token="secret value here"',
+      "Cookie: __Host-oa_session=abc; other=xyz",
+      "Authorization: Basic dXNlcjpwYXNz",
+      `GET https://api.cloudflare.com/client/v4/accounts/${ACCT}/r2?secret=1\nBearer my-secret-token jwt ${JWT} user@example.com`,
+      "prodClean https://evil.example /healthz got no response (timeout)",
+      "prodClean inventory got no response (custom_secret_reason)",
+      "prodClean inventory got no response (toString)",
+      `timeout ${"a ".repeat(150)}`,
+    ];
+    for (const raw of sensitiveCases) {
+      expect(asFail(new InfraError(raw)).message, raw).toBe("InfraError");
+    }
+
+    // CfError: preserves real HTTP status without raw message/path.
+    const cf502 = asFail(
       new CfError("GET", "/secret/path", 502, "sensitive raw body"),
     );
-    expect(cf.code).toBe("error");
-    expect(cf.message).toBe("CfError: HTTP 502");
+    expect(cf502.code).toBe("error");
+    expect(cf502.message).toBe("CfError: HTTP 502");
+
+    // CfError status 0: strict fixed allowlist categories, never HTTP 0 or raw text.
+    expect(
+      formatCfDetail(
+        new CfError("GET", "/secret/path", 0, "network: TimeoutError"),
+      ),
+    ).toBe("CfError: timeout");
+    expect(
+      formatCfDetail(
+        new CfError("GET", "/secret/path", 0, "network: AbortError"),
+      ),
+    ).toBe("CfError: timeout");
+    expect(
+      formatCfDetail(
+        new CfError("GET", "/secret/path", 0, "ETIMEDOUT on secret.host"),
+      ),
+    ).toBe("CfError: timeout");
+    const cfCauseTimeout = new CfError(
+      "GET",
+      "/secret/path",
+      0,
+      "network: TypeError",
+    );
+    cfCauseTimeout.cause = new TypeError("fetch failed", {
+      cause: Object.assign(new Error("connect timed out"), {
+        code: "UND_ERR_CONNECT_TIMEOUT",
+      }),
+    });
+    expect(formatCfDetail(cfCauseTimeout)).toBe("CfError: timeout");
+
+    expect(
+      formatCfDetail(
+        new CfError("GET", "/secret/path", 0, "network: TypeError"),
+      ),
+    ).toBe("CfError: network error");
+    const cfCauseNet = new CfError("GET", "/secret/path", 0, "network: Error");
+    cfCauseNet.cause = Object.assign(new Error("reset"), {
+      code: "ECONNRESET",
+    });
+    expect(formatCfDetail(cfCauseNet)).toBe("CfError: network error");
+
+    expect(
+      formatCfDetail(
+        new CfError("GET", "/secret/path", 0, "secret raw transport failure"),
+      ),
+    ).toBe("CfError: transport error");
+    expect(
+      formatCfDetail(new CfError("GET", "/secret/path", 0, "network: Error")),
+    ).toBe("CfError: transport error");
 
     // Non-Infra / non-Cf unexpected errors stay opaque.
     expect(asFail(new RangeError("secret details")).message).toBe("RangeError");
@@ -593,41 +699,52 @@ describe("prodclean-monitor", () => {
     };
 
     const objs = buildObjects(30);
-    const tHour0 = Date.UTC(2027, 0, 2, 0, 17, 0, 0);
-    const tHour5 = Date.UTC(2027, 0, 2, 5, 17, 0, 0);
+    const olderVersions = Array.from({ length: 25 }, (_, i) => `1.0.${i}`);
+    const hourA = releaseSampleShard(olderVersions[0] as string);
+    const hourB = releaseSampleShard(
+      olderVersions.find((v) => releaseSampleShard(v) !== hourA) as string,
+    );
+    const tHourA = Date.UTC(2027, 0, 2, hourA, 17, 0, 0);
+    const tHourB = Date.UTC(2027, 0, 2, hourB, 17, 0, 0);
 
-    const w0 = {
+    const wA = {
       ...world(),
-      health: { schedulerTickAt: tHour0 - 60_000 },
+      health: { schedulerTickAt: tHourA - 60_000 },
       objects: objs,
     };
-    const r0 = await monitor(w0, baseEnv(), tHour0, { pubkey: pub });
-    expect(r0).toMatchObject({ code: 0, line: "prod-clean: pass" });
-    const v0 = moduleVersionsFrom(r0.calls);
+    const rA = await monitor(wA, baseEnv(), tHourA, { pubkey: pub });
+    expect(rA).toMatchObject({ code: 0, line: "prod-clean: pass" });
+    const vA = moduleVersionsFrom(rA.calls);
 
-    const w5 = {
+    const wB = {
       ...world(),
-      health: { schedulerTickAt: tHour5 - 60_000 },
+      health: { schedulerTickAt: tHourB - 60_000 },
       objects: objs,
     };
-    const r5 = await monitor(w5, baseEnv(), tHour5, { pubkey: pub });
-    expect(r5).toMatchObject({ code: 0, line: "prod-clean: pass" });
-    const v5 = moduleVersionsFrom(r5.calls);
+    const rB = await monitor(wB, baseEnv(), tHourB, { pubkey: pub });
+    expect(rB).toMatchObject({ code: 0, line: "prod-clean: pass" });
+    const vB = moduleVersionsFrom(rB.calls);
 
     // Bounded: far fewer than all 30 releases checked per run.
-    expect(v0.length).toBeLessThan(10);
-    expect(v5.length).toBeLessThan(10);
+    expect(vA.length).toBeLessThan(15);
+    expect(vB.length).toBeLessThan(15);
     // Newest 5 (1.0.29..1.0.25) always verified in both runs.
     for (const v of ["1.0.29", "1.0.28", "1.0.27", "1.0.26", "1.0.25"]) {
-      expect(v0).toContain(v);
-      expect(v5).toContain(v);
+      expect(vA).toContain(v);
+      expect(vB).toContain(v);
     }
     // Different UTC hours select different older slices (proving now: d.now is wired).
-    const older0 = v0.filter((v) => Number(v.split(".")[2]) < 25).sort();
-    const older5 = v5.filter((v) => Number(v.split(".")[2]) < 25).sort();
-    expect(older0.length).toBeGreaterThan(0);
-    expect(older5.length).toBeGreaterThan(0);
-    expect(older0).not.toEqual(older5);
+    const olderA = vA.filter((v) => Number(v.split(".")[2]) < 25).sort();
+    const olderB = vB.filter((v) => Number(v.split(".")[2]) < 25).sort();
+    expect(olderA).toEqual(
+      olderVersions.filter((v) => releaseSampleShard(v) === hourA).sort(),
+    );
+    expect(olderB).toEqual(
+      olderVersions.filter((v) => releaseSampleShard(v) === hourB).sort(),
+    );
+    expect(olderA.length).toBeGreaterThan(0);
+    expect(olderB.length).toBeGreaterThan(0);
+    expect(olderA).not.toEqual(olderB);
   });
 
   it("a report inventory refuses fails even after a pass", async () => {
